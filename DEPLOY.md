@@ -130,7 +130,11 @@ Vercel 프로젝트 **Settings → Domains**에 도메인을 추가하고, Verce
 
 ## 예전 플랫폼에서 남은 파일
 
-`Dockerfile`, `.dockerignore`, `render.yaml`은 Render에 올리던 시절 파일이다.
-지금은 아무것도 이 파일들을 읽지 않고, `.vercelignore`가 함수 번들에서도 빼
-두므로 배포에 영향은 없다. 같은 이유로 `CLOUDFLARE_TUNNEL_SETUP.md`(내 PC를
-터널로 공개하는 방법)도 지금 쓰는 방식이 아니다.
+Render에 올리던 `Dockerfile`·`render.yaml`과, 내 PC를 터널로 공개하던
+`CLOUDFLARE_TUNNEL_SETUP.md`·`start-public-dashboard.cmd`는 2026-11-26에 지웠다.
+아무것도 읽지 않던 파일들이다.
+
+`.dockerignore`는 남겨 둔다. Render 시절에 만든 파일이지만 지금도 쓰인다 — EKS
+수집기 이미지가 리포 루트를 컨텍스트로 빌드되므로
+(`docker build -f deploy/collector/Dockerfile … .`), 이 파일이 `.git`·`.env`·
+`.cache`를 빌드에 딸려 들어가지 않게 막는다. 지우면 안 된다.
