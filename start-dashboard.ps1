@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$workspace = "C:\Users\fksgm\Documents\Codex\2026-04-21-24-https-store-kyobobook-co-kr"
+$workspace = "C:\claude\book_dashboard"
 $serverScript = Join-Path $workspace "server.js"
 $healthUrl = "http://127.0.0.1:3000/api/health"
 
