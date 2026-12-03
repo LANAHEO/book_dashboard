@@ -1432,6 +1432,15 @@ const loadingGroups = new Set();
 // 분야+기간을 마지막으로 받은 때. 한 번 받은 것은 refresh 로 부를 때만 다시 받는다.
 const groupLoadedAt = new Map();
 const failedGroups = new Map();
+// 받다가 실패한 때. 그 분야는 이만큼 지나기 전에는 다시 부르지 않는다 — 실패하면 다시
+// 그리고, 다시 그리면 또 부르고, 또 실패해서 요청이 끝없이 도는 것을 여기서 끊는다
+// (2026-12-03, 옆 분야 미리 받기가 404 를 받자 초당 수십 번 돌았다).
+const groupFailedAt = new Map();
+const GROUP_RETRY_MS = 30 * 1000;
+
+function shownGroupToken() {
+  return `${state.categoryGroup}:${state.categoryPeriod}`;
+}
 
 // 캐시에 얹히느냐가 전부다 — CDN MISS는 1.2~1.4초, HIT는 13~31ms다.
 // 그래서 주소를 분야+기간으로 고정한다. 34분야 × 3기간 = 102개뿐이라
@@ -1448,10 +1457,20 @@ function requestGroup(groupKey, period, options = {}) {
     return;
   }
 
+  // 방금 실패한 분야는 잠깐 쉰다. 누가 부르든(그리기·5분 확인·옆 분야 미리 받기) 같다.
+  if (Date.now() - (groupFailedAt.get(token) || 0) < GROUP_RETRY_MS) {
+    return;
+  }
+
   loadingGroups.add(token);
 
   fetch(`/api/list?group=${encodeURIComponent(groupKey)}&period=${encodeURIComponent(period)}`)
     .then((response) => {
+      // 그 분야에 이 기간의 목록이 없다는 답이다(알라딘 장르소설 실시간처럼). 실패가 아니다.
+      if (response.status === 404) {
+        return { lists: [] };
+      }
+
       if (!response.ok) {
         throw new Error(`HTTP ${response.status}`);
       }
@@ -1461,10 +1480,23 @@ function requestGroup(groupKey, period, options = {}) {
     .then((payload) => {
       // 다시 받았는데 달라진 것이 없으면 다시 그리지 않는다(보던 자리가 흔들린다).
       let changed = failedGroups.has(token);
+      let unread = false;
 
       for (const list of payload.lists || []) {
         if (list && list.id) {
           const before = loadedLists.get(list.id);
+
+          // 서버가 저장소를 잠깐 못 읽으면 빈 목록에 사유만 적어 준다. 보이던 순위를 그것으로
+          // 덮지 않는다 — 방금까지 맞던 값이다. 조금 뒤에 다시 받는다.
+          if (
+            before &&
+            (before.items || []).length &&
+            list.error &&
+            !(list.items || []).length
+          ) {
+            unread = true;
+            continue;
+          }
 
           if (
             !before ||
@@ -1479,21 +1511,31 @@ function requestGroup(groupKey, period, options = {}) {
         }
       }
 
-      groupLoadedAt.set(token, Date.now());
+      if (unread) {
+        groupFailedAt.set(token, Date.now());
+      } else {
+        groupLoadedAt.set(token, Date.now());
+        groupFailedAt.delete(token);
+      }
+
       failedGroups.delete(token);
 
       return changed;
     })
     .catch((error) => {
+      groupFailedAt.set(token, Date.now());
+
       // 다시 받다가 실패한 것은 조용히 넘긴다 — 보이던 목록은 방금까지 맞던 값이고
       // 다음 확인에서 다시 받는다. 처음 받다가 실패했을 때만 그 자리에 사유를 적는다.
-      // (표시를 지우면 다시 그리기 → 다시 요청 → 또 실패로 맴돈다.)
       if (already) {
         return false;
       }
 
       failedGroups.set(token, `목록을 불러오지 못했습니다. ${error.message}`);
-      return true;
+
+      // 사유를 적을 자리는 지금 보고 있는 분야뿐이다. 미리 받던 옆 분야가 실패한 것으로는
+      // 화면을 다시 그리지 않는다.
+      return token === shownGroupToken();
     })
     .then((changed) => {
       loadingGroups.delete(token);
@@ -1546,10 +1588,11 @@ function withLoadedItems(list) {
   }
 
   const loaded = loadedLists.get(list.id);
-  const groupKey = (list.groupKeys || [])[0] || "";
 
   if (!loaded) {
-    const failure = failedGroups.get(`${groupKey}:${list.period}`);
+    // 지금 보고 있는 분야로 찾는다. 목록의 첫 분야로 찾으면 두 분야가 함께 쓰는 목록
+    // (교보 중등·고등 참고서)은 둘째 분야 화면에서 실패 사유를 못 찾아 "불러오는 중"으로 남는다.
+    const failure = failedGroups.get(`${state.categoryGroup}:${list.period}`);
 
     if (failure) {
       return { ...list, error: failure };
@@ -1665,26 +1708,31 @@ function renderCategoryBoard(lists) {
   // 받아 둔 지 한 주기(5분)가 넘은 분야는 보이던 값을 그대로 둔 채 뒤에서 다시 받는다.
   // 달라졌으면 그때 다시 그린다. 미리 받아 둔 옆 분야를 한참 뒤에 눌렀을 때 옛 순위가
   // 그대로 남지 않게 하려는 것이다.
-  // 받다가 실패한 분야는 여기서 다시 부르지 않는다 — 다시 그리기 → 다시 요청 → 또 실패로
-  // 맴돈다. 그건 5분마다 도는 확인이 다시 받는다.
-  const shownToken = `${state.categoryGroup}:${state.categoryPeriod}`;
+  // 받다가 실패한 분야는 잠깐 쉬었다가 다시 받는다(requestGroup 의 GROUP_RETRY_MS) — 쉬지
+  // 않으면 다시 그리기 → 다시 요청 → 또 실패로 맴돈다.
+  const shownToken = shownGroupToken();
 
-  if (
-    activeLists.some((list) => list.pendingItems) ||
-    (groupIsStale(shownToken) && !failedGroups.has(shownToken))
-  ) {
+  if (activeLists.some((list) => list.pendingItems) || groupIsStale(shownToken)) {
     // 방금 받았는데도 빈 칸이 남은 것(서점이 그 목록을 안 내준 경우)은 다시 부르지 않는다.
     requestGroup(state.categoryGroup, state.categoryPeriod, { refresh: groupIsStale(shownToken) });
   } else {
     const idle = window.requestIdleCallback || ((fn) => window.setTimeout(fn, 300));
     const groupIndex = groups.findIndex((group) => group.key === state.categoryGroup);
+    const period = state.categoryPeriod;
+    // 이 기간의 목록이 없는 분야는 받을 것이 없다(알라딘 장르소설에는 실시간이 없다).
     const neighbours = [1, -1, 2, -2]
       .map((offset) => groups[groupIndex + offset])
-      .filter(Boolean);
+      .filter(
+        (group) =>
+          group &&
+          lists.some(
+            (list) => list.period === period && (list.groupKeys || []).includes(group.key)
+          )
+      );
 
     idle(() => {
       for (const group of neighbours) {
-        requestGroup(group.key, state.categoryPeriod);
+        requestGroup(group.key, period);
       }
     });
   }
