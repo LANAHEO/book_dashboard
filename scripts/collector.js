@@ -26,7 +26,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const server = require("../server.js");
-const { createCollectorNotifier } = require("./notifier.js");
+const { createCollectorNotifier, isPausedAnswer } = require("./notifier.js");
 
 function parseArgs(argv) {
   const args = {};
@@ -357,6 +357,8 @@ async function collectRemoteRows(scope) {
     let follow = null;
     // 전수 수집에서 놓친 변화. 답을 못 받았으면 null 로 둔다 — "없었다"([])와 다르다.
     let late = null;
+    // Vercel 이 프로젝트를 멈췄다고 답했다(지출 한도). 알림이 기다리지 않고 바로 간다.
+    let paused = false;
 
     // 서점이 막아서 쉬는 중이면 부르지 않는다. 실패로 세므로 이어지면 알림이 간다.
     const resting = remoteRest.get(store);
@@ -376,10 +378,21 @@ async function collectRemoteRows(scope) {
           signal: AbortSignal.timeout(REMOTE_TIMEOUT_MS)
         }
       );
-      const body = await response.json().catch(() => ({}));
+      const raw = await response.text().catch(() => "");
+      let body = {};
+
+      try {
+        body = JSON.parse(raw) || {};
+      } catch (error) {
+        body = {};
+      }
+
       ok = response.ok && body.ok === true;
+      paused = isPausedAnswer(response.status, response.headers.get("x-vercel-error"), raw);
       const what = scope === "all" ? "전부 받음" : body.changed ? "바뀜, 다시 받음" : "같음";
-      line = `HTTP ${response.status} · ${((body.elapsedMs || 0) / 1000).toFixed(1)}초 · ${ok ? what : body.error || "실패"}`;
+      line = paused
+        ? `HTTP ${response.status} · 사이트가 멈춰 있다(DEPLOYMENT_PAUSED — 버셀 지출 한도)`
+        : `HTTP ${response.status} · ${((body.elapsedMs || 0) / 1000).toFixed(1)}초 · ${ok ? what : body.error || "실패"}`;
       follow = body.follow && typeof body.follow === "object" ? body.follow : null;
       late = ok && Array.isArray(body.late) ? body.late : null;
 
@@ -410,7 +423,7 @@ async function collectRemoteRows(scope) {
       console.error(`${stamp()} vercel:${store} 따라가기 결과를 적지 못했다:`, error.message);
     }
 
-    results.push({ store, ok, line, follow, late });
+    results.push({ store, ok, line, follow, late, paused });
 
     if (remoteFailStreak >= 5) {
       problems.add("Vercel 의 알라딘 수집이 5회 넘게 연속 실패한 적이 있다.");
