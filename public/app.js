@@ -53,7 +53,14 @@ function badgeIdleText() {
   }
 
   // "자동 갱신"만 적으면 이 숫자가 순위의 집계 기준으로 읽힌다. 이건 우리가 서점을
-  // 다시 긁는 간격이고, 순위 자체의 기준은 아래 수집 시점 표에 서점별로 따로 있다.
+  // 다시 들여다보는 간격이고, 순위 자체의 기준은 아래 수집 시점 표에 서점별로 따로 있다.
+  //
+  // 일간·주간도 이제 같은 간격으로 서점이 바꿨는지 확인하고, 바뀌었으면 그 자리에서
+  // 받는다(server.js followStores). 예전 문구는 "일반 6시간"이었다.
+  if (intervals.followMinutes) {
+    return `서점 확인 주기 · ${intervals.followMinutes}분마다 · 바뀌면 바로 반영`;
+  }
+
   return `우리 수집 주기 · 실시간 ${intervals.realtimeMinutes}분 / 일반 ${intervals.standardHours}시간`;
 }
 const BADGE_UPDATE_FLASH_MS = 3200;
@@ -1420,39 +1427,117 @@ function renderCategoryPeriodSwitcher(lists, accent) {
 // 분야별 항목은 대시보드 응답에 없다(서점 전체 분야를 담으면 10MB를 넘겨 CDN 캐시가
 // 꺼진다). 지금 보고 있는 분야 세 개만 /api/list 로 받아 두고 재사용한다.
 const loadedLists = new Map();
-// 분야+기간 단위로 받는다. 같은 주소를 두 번 부르지 않기 위한 표시.
+// 분야+기간 단위로 받는다. 지금 요청이 나가 있는 것 — 같은 주소를 겹쳐 부르지 않는다.
 const loadingGroups = new Set();
+// 분야+기간을 마지막으로 받은 때. 한 번 받은 것은 refresh 로 부를 때만 다시 받는다.
+const groupLoadedAt = new Map();
 const failedGroups = new Map();
 
 // 캐시에 얹히느냐가 전부다 — CDN MISS는 1.2~1.4초, HIT는 13~31ms다.
 // 그래서 주소를 분야+기간으로 고정한다. 34분야 × 3기간 = 102개뿐이라
 // 누군가 한 번 열면 그 뒤로는 모두가 캐시를 쓴다.
-function requestGroup(groupKey, period) {
+//
+// refresh: 이미 받아 둔 분야를 다시 받는다(refreshShownGroup). 예전에는 한 번 받은 분야
+// 목록을 화면을 닫을 때까지 다시 받지 않았다. 아침에 열어 둔 화면의 분야 순위는 저녁까지
+// 아침 것이었고, 그 숫자를 서점과 견주면 당연히 달랐다.
+function requestGroup(groupKey, period, options = {}) {
   const token = `${groupKey}:${period}`;
+  const already = groupLoadedAt.has(token);
 
-  if (loadingGroups.has(token)) {
+  if (loadingGroups.has(token) || (already && !options.refresh)) {
     return;
   }
 
   loadingGroups.add(token);
 
   fetch(`/api/list?group=${encodeURIComponent(groupKey)}&period=${encodeURIComponent(period)}`)
-    .then((response) => response.json())
+    .then((response) => {
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+      }
+
+      return response.json();
+    })
     .then((payload) => {
+      // 다시 받았는데 달라진 것이 없으면 다시 그리지 않는다(보던 자리가 흔들린다).
+      let changed = failedGroups.has(token);
+
       for (const list of payload.lists || []) {
         if (list && list.id) {
+          const before = loadedLists.get(list.id);
+
+          if (
+            !before ||
+            before.updatedAt !== list.updatedAt ||
+            (before.warning || "") !== (list.warning || "") ||
+            (before.error || "") !== (list.error || "")
+          ) {
+            changed = true;
+          }
+
           loadedLists.set(list.id, list);
         }
       }
+
+      groupLoadedAt.set(token, Date.now());
+      failedGroups.delete(token);
+
+      return changed;
     })
     .catch((error) => {
-      // 표시를 지우면 다시 그리기 → 다시 요청 → 또 실패로 맴돈다.
-      // 실패한 목록에 오류를 심어 두고 그 자리에 사유가 보이게 한다.
+      // 다시 받다가 실패한 것은 조용히 넘긴다 — 보이던 목록은 방금까지 맞던 값이고
+      // 다음 확인에서 다시 받는다. 처음 받다가 실패했을 때만 그 자리에 사유를 적는다.
+      // (표시를 지우면 다시 그리기 → 다시 요청 → 또 실패로 맴돈다.)
+      if (already) {
+        return false;
+      }
+
       failedGroups.set(token, `목록을 불러오지 못했습니다. ${error.message}`);
+      return true;
     })
-    .finally(() => {
-      renderDashboard();
+    .then((changed) => {
+      loadingGroups.delete(token);
+
+      if (changed) {
+        renderDashboard();
+      }
     });
+}
+
+// 지금 보고 있는 분야를 다시 받는다. 열어 둔 화면이 5분마다 순위표가 바뀌었는지 물을 때
+// 같이 부른다(refreshIfChanged). 분야 목록은 순위표(스냅샷)와 따로 저장되고 따로 바뀌므로
+// 순위표가 그대로여도 분야 목록은 달라져 있을 수 있다.
+//
+// 가려진 탭은 받지 않고 빚으로 적어 둔다. 탭으로 돌아오는 순간 갚는다(watchTabReturn).
+// 종일 열어만 둔 탭이 5분마다 목록을 받아 가면 보는 사람 없이 저장소만 읽힌다.
+let groupRefreshOwed = false;
+
+function refreshShownGroup() {
+  if (document.visibilityState === "hidden") {
+    groupRefreshOwed = true;
+    return;
+  }
+
+  groupRefreshOwed = false;
+
+  const showing =
+    state.activeView === "category" && state.categoryGroup && state.categoryPeriod
+      ? `${state.categoryGroup}:${state.categoryPeriod}`
+      : "";
+
+  // 보고 있는 분야만 다시 받는다. 보지 않는 분야(미리 받아 둔 옆 분야 포함)는 그 분야를
+  // 열 때 받은 지 오래됐으면 다시 받는다(renderCategoryBoard 의 groupIsStale) — 보지도
+  // 않는 분야를 5분마다 전부 다시 받으면 저장소만 읽힌다.
+  if (showing && (groupLoadedAt.has(showing) || failedGroups.has(showing))) {
+    requestGroup(state.categoryGroup, state.categoryPeriod, { refresh: true });
+  }
+}
+
+// 받아 둔 분야가 한 수집 주기(5분)보다 오래됐는가. 한 번도 안 받았으면 오래된 것이다.
+function groupIsStale(token) {
+  const loadedAt = groupLoadedAt.get(token);
+
+  return !loadedAt || Date.now() - loadedAt > collectIntervalMs();
 }
 
 function withLoadedItems(list) {
@@ -1461,9 +1546,9 @@ function withLoadedItems(list) {
   }
 
   const loaded = loadedLists.get(list.id);
+  const groupKey = (list.groupKeys || [])[0] || "";
 
   if (!loaded) {
-    const groupKey = (list.groupKeys || [])[0] || "";
     const failure = failedGroups.get(`${groupKey}:${list.period}`);
 
     if (failure) {
@@ -1473,7 +1558,20 @@ function withLoadedItems(list) {
     return { ...list, pendingItems: true };
   }
 
-  return { ...list, items: loaded.items || [], error: loaded.error || list.error };
+  // 권수·기준 날짜·경고도 따로 받은 목록의 것을 쓴다. 순위표에 실린 값은 순위표를 마지막으로
+  // 만든 때의 것이라, 항목만 새것으로 바꾸면 "100권 수집 · 12월 2일 기준" 같은 머리글이
+  // 아래 순위와 어긋난다.
+  return {
+    ...list,
+    items: loaded.items || [],
+    itemCount: Number.isFinite(loaded.itemCount) ? loaded.itemCount : list.itemCount,
+    sourceStamp: loaded.sourceStamp || list.sourceStamp,
+    updatedAt: loaded.updatedAt || list.updatedAt,
+    checkedAt: loaded.checkedAt || list.checkedAt,
+    warning: loaded.warning || "",
+    stale: Boolean(loaded.stale),
+    error: loaded.error || ""
+  };
 }
 
 function categoryGroupsWithLists(lists) {
@@ -1564,8 +1662,19 @@ function renderCategoryBoard(lists) {
 
   // 지금 분야를 받아 두고, 좌우 이웃도 한가할 때 미리 당긴다.
   // 분야는 좌우로 훑어 보는 자리라 다음에 누를 것이 대개 옆에 있다.
-  if (activeLists.some((list) => list.pendingItems)) {
-    requestGroup(state.categoryGroup, state.categoryPeriod);
+  // 받아 둔 지 한 주기(5분)가 넘은 분야는 보이던 값을 그대로 둔 채 뒤에서 다시 받는다.
+  // 달라졌으면 그때 다시 그린다. 미리 받아 둔 옆 분야를 한참 뒤에 눌렀을 때 옛 순위가
+  // 그대로 남지 않게 하려는 것이다.
+  // 받다가 실패한 분야는 여기서 다시 부르지 않는다 — 다시 그리기 → 다시 요청 → 또 실패로
+  // 맴돈다. 그건 5분마다 도는 확인이 다시 받는다.
+  const shownToken = `${state.categoryGroup}:${state.categoryPeriod}`;
+
+  if (
+    activeLists.some((list) => list.pendingItems) ||
+    (groupIsStale(shownToken) && !failedGroups.has(shownToken))
+  ) {
+    // 방금 받았는데도 빈 칸이 남은 것(서점이 그 목록을 안 내준 경우)은 다시 부르지 않는다.
+    requestGroup(state.categoryGroup, state.categoryPeriod, { refresh: groupIsStale(shownToken) });
   } else {
     const idle = window.requestIdleCallback || ((fn) => window.setTimeout(fn, 300));
     const groupIndex = groups.findIndex((group) => group.key === state.categoryGroup);
@@ -2168,6 +2277,9 @@ function scheduleDashboardRefresh() {
 async function refreshIfChanged() {
   let needFull = !state.dashboard;
 
+  // 분야 목록은 순위표와 따로 바뀐다. 순위표가 그대로여도 보고 있는 분야는 다시 받는다.
+  refreshShownGroup();
+
   if (!needFull) {
     try {
       const response = await fetch("/api/dashboard/meta");
@@ -2227,6 +2339,9 @@ function watchTabReturn() {
 
     if (!Number.isFinite(age) || age >= collectIntervalMs()) {
       refreshIfChanged();
+    } else if (groupRefreshOwed) {
+      // 가려져 있는 동안 미뤄 둔 분야 목록을 지금 받는다.
+      refreshShownGroup();
     }
   });
 }

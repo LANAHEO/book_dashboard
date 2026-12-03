@@ -206,6 +206,7 @@ async function storeRanks(list, options = {}) {
   const realtimeDrift = [];
   // 우리 값이 묵어서 어긋난 것으로 보이는 건. 버그로 치지 않고 참고로만 적는다.
   const staleDrift = [];
+  const staleDriftDetail = [];
   // 고정 목록이 어긋난 건. 서점 페이지를 새로 받아 한 번 더 확인한 뒤에 판정한다.
   const suspects = [];
   // 같은 목록을 의심 건마다 다시 받지 않는다 — 서점을 두들기지 않기 위해서다.
@@ -303,6 +304,14 @@ async function storeRanks(list, options = {}) {
 
     if (ageMin > FRESH_LIMIT_MINUTES) {
       staleDrift.push(`${s.where} → ${verdict} (우리 값 ${ageMin}분 전)`);
+      // 알림이 읽는 쪽. held 는 서점이 목록을 덜 내줘 직전 값을 붙들고 있는 목록이다
+      // (화면에 "이전 값"으로 표시된다) — 그건 다른 알림이 맡으므로 가려서 본다.
+      staleDriftDetail.push({
+        where: s.where,
+        line: `${s.where} → ${verdict} (우리 값 ${ageMin}분 전)`,
+        listId: s.list.id,
+        held: Boolean(s.list.stale)
+      });
       continue;
     }
 
@@ -393,6 +402,7 @@ async function storeRanks(list, options = {}) {
     fixedOk,
     fixedProblems,
     staleDrift,
+    staleDriftDetail,
     realtimeDrift: realtimeDrift.length,
     skipped,
     unreachable,
@@ -406,7 +416,9 @@ async function storeRanks(list, options = {}) {
   }
 
   if (staleDrift.length) {
-    console.log("\n묵은 값과 어긋난다 — 다음 수집에서 맞춰질 값이다 (경고, 수집은 계속한다):");
+    // 서점이 바꾼 것은 5분마다 따라간다(server.js followStores). 여기 걸렸으면 서점이 막
+    // 바꾼 순간이거나 따라가기가 놓친 것이다. 같은 자리가 두 검사 연속이면 알림이 간다.
+    console.log("\n화면 값이 서점보다 늦다 — 서점이 막 바꿨거나 따라가기가 놓친 것이다 (경고, 수집은 계속한다):");
     staleDrift.forEach((n) => console.log(`  ${n}`));
     finish(3, report);
   }

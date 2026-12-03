@@ -61,7 +61,11 @@ const args = parseArgs(process.argv.slice(2));
 const INTERVAL_MS = server.COLLECT_INTERVAL_MINUTES * 60 * 1000;
 const OFFSET_MS = 60 * 1000;
 
-// 일간·주간·월간까지 훑는 전수 수집은 6시간에 한 번(UTC 00·06·12·18시 = 한국 09·15·21·03시).
+// 전부 다시 받는 전수 수집은 6시간에 한 번(UTC 00·06·12·18시 = 한국 09·15·21·03시).
+//
+// 일간·주간·월간은 이제 이때만 받는 것이 아니다. 회차마다 서점이 새 집계를 올렸는지 보고
+// 올렸으면 그 회차에 받는다(server.js followStores). 전수 수집은 그러고도 놓친 것이 있는지
+// 세는 검사로 남는다 — 여기서야 바뀐 것이 보인 목록 수가 아침 슬랙 점검에 적힌다.
 //
 // ⚠ 한국 시간 10시대에는 전수 수집을 두지 않는다. admin-v3.1 배치
 // "출판 상품 랭킹 v2 크롤링"이 매일 10:00 에 같은 세 서점의 베스트셀러를 긁는다
@@ -223,6 +227,56 @@ function describeResult(result) {
   return `${action}${probe ? ` · ${probe}` : ""}${foreign}`;
 }
 
+// 서점 따라가기(server.js followStores)가 이 회차에 한 일을 한 줄로. 한 일이 없으면 "".
+//   교보 일간(2026.12.03) 바뀜 → 분야 27개 · 새로 27 · 뒤처진 것 7 · 재확인 20 · 실패 1
+function describeFollow(follow) {
+  if (!follow) {
+    return "";
+  }
+
+  const parts = [];
+
+  for (const flip of follow.flips || []) {
+    parts.push(
+      `${flip.label}${flip.stamp ? `(${flip.stamp})` : ""} 바뀜${flip.members ? ` → 분야 ${flip.members}개` : ""}`
+    );
+  }
+
+  const reloaded = follow.reloaded || {};
+  const names = { new: "새로", behind: "뒤처진 것", settle: "그대로인지", confirm: "재확인", rotate: "돌려 보기" };
+
+  for (const [key, label] of Object.entries(names)) {
+    if (reloaded[key]) {
+      parts.push(`${label} ${reloaded[key]}`);
+    }
+  }
+
+  if (follow.changed) {
+    parts.push(`바뀐 목록 ${follow.changed}`);
+  }
+
+  if (follow.failed) {
+    parts.push(`실패 ${follow.failed}`);
+  }
+
+  if (follow.deferred) {
+    parts.push(`미룸 ${follow.deferred}`);
+  }
+
+  return parts.join(" · ");
+}
+
+// 전수 수집이 그제야 찾은 변화(server.js followLateChanges). 따라가기가 놓친 것이다.
+function describeLate(late) {
+  if (!Array.isArray(late) || !late.length) {
+    return "";
+  }
+
+  const shown = late.slice(0, 5).map((entry) => `[${STORE_LABEL[entry.storeId] || entry.storeId}] ${entry.name}`);
+
+  return `${late.length}개 — ${shown.join(", ")}${late.length > 5 ? ` 외 ${late.length - 5}개` : ""}`;
+}
+
 // Vercel 에게 맡은 서점(알라딘)을 받아 달라고 한다. 실패해도 이 회차의 교보·예스24
 // 수집은 그대로 한다. 연속으로 실패하면 마감 때 빨간 표시로 알린다.
 // 돌려주는 것은 서점별 결과 [{ store, ok, line }] 다 — 알림이 연속 실패를 센다.
@@ -252,6 +306,8 @@ async function collectRemoteRows(scope) {
   for (const store of REMOTE_STORES) {
     let line;
     let ok = false;
+    let follow = null;
+    let late = [];
 
     try {
       const response = await fetch(
@@ -265,13 +321,26 @@ async function collectRemoteRows(scope) {
       ok = response.ok && body.ok === true;
       const what = scope === "all" ? "전부 받음" : body.changed ? "바뀜, 다시 받음" : "같음";
       line = `HTTP ${response.status} · ${((body.elapsedMs || 0) / 1000).toFixed(1)}초 · ${ok ? what : body.error || "실패"}`;
+      follow = body.follow && typeof body.follow === "object" ? body.follow : null;
+      late = Array.isArray(body.late) ? body.late : [];
     } catch (error) {
       line = `요청 실패 — ${error.message}`;
     }
 
     remoteFailStreak = ok ? 0 : remoteFailStreak + 1;
     console.log(`${stamp()} vercel:${store.padEnd(6)} scope=${scope.padEnd(8)} ${line}`);
-    results.push({ store, ok, line });
+
+    const followed = describeFollow(follow);
+
+    if (followed) {
+      console.log(`    따라감 ${followed}`);
+    }
+
+    if (late.length) {
+      console.log(`    늦게 찾음 ${describeLate(late)}`);
+    }
+
+    results.push({ store, ok, line, follow, late });
 
     if (remoteFailStreak >= 5) {
       problems.add("Vercel 의 알라딘 수집이 5회 넘게 연속 실패한 적이 있다.");
@@ -407,6 +476,8 @@ async function main() {
     const roundStartedAt = Date.now();
     let roundOk = false;
     let roundError = "";
+    let follow = null;
+    let late = [];
     console.log(`${stamp()} ▶ 회차 #${round} 시작 scope=${scope}`);
     server.takeRoundStats(); // 회차 사이에 쌓인 것은 버리고 이 회차 것만 센다.
 
@@ -421,6 +492,18 @@ async function main() {
         `${stamp()} ${roundOk ? "✔" : "✖"} 회차 #${round} ${roundOk ? "끝" : "실패"} scope=${scope} ${(result.elapsedMs / 1000 || 0).toFixed(1)}초 · ${describeResult(result)}`
       );
       failStreak = roundOk ? 0 : failStreak + 1;
+      follow = result.follow || null;
+      late = Array.isArray(result.late) ? result.late : [];
+
+      const followed = describeFollow(follow);
+
+      if (followed) {
+        console.log(`    따라감 ${followed}`);
+      }
+
+      if (late.length) {
+        console.log(`    늦게 찾음 ${describeLate(late)}`);
+      }
     } catch (error) {
       failStreak += 1;
       roundError = (error && error.message) || String(error);
@@ -453,7 +536,11 @@ async function main() {
       fetched: stats.fetched,
       writeFailed: counted.writeFailed,
       wrote: counted.wrote,
-      remote
+      remote,
+      // 서점 따라가기가 한 일과, 전수 수집이 그제야 찾은 변화. 아침 점검에 적는다.
+      follow: [follow, ...remote.map((entry) => entry.follow)].filter(Boolean),
+      sweep: scope === "all" && roundOk,
+      late: [...late, ...remote.flatMap((entry) => entry.late || [])]
     });
 
     if (args.once) {
