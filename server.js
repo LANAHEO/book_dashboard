@@ -3475,7 +3475,13 @@ async function loadSource(id, options = {}) {
       };
     }
 
-    noteFetch(definition, fetchStartedAt, "ok", { items: (result.items || []).length });
+    // before·fixed 는 하루 요약용이다(scripts/notifier.js). 고정 목록이 직전보다 눈에 띄게
+    // 줄어든 채 받아들여졌으면 아침 요약에 적는다 — 붙드는 장치를 비껴간 것이 있어도 보이게.
+    noteFetch(definition, fetchStartedAt, "ok", {
+      items: (result.items || []).length,
+      before: previous && Array.isArray(previous.items) ? previous.items.length : null,
+      fixed: definition.realtime !== true && definition.derived !== true
+    });
     const payload = buildPayload(definition, result, { previous });
     cache.set(id, {
       payload,
@@ -5083,6 +5089,7 @@ module.exports.describeCollectRole = describeCollectRole;
 module.exports.isDryRun = isDryRun;
 module.exports.takeRoundStats = takeRoundStats;
 // 수집기의 슬랙 알림이 "열려 있는 오류"를 한 행에 적어 두는 데 쓴다(scripts/notifier.js).
+module.exports.readCollectHeartbeat = readCollectHeartbeat;
 module.exports.readPersistedSource = readPersistedSource;
 module.exports.writePersistedSource = writePersistedSource;
 module.exports.COLLECT_INTERVAL_MINUTES = COLLECT_INTERVAL_MINUTES;

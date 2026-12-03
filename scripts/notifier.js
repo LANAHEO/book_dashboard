@@ -4,7 +4,11 @@
 //
 // 보내는 것은 세 가지다.
 //   1) 오류가 생긴 순간 한 번, 풀린 순간 한 번(복구). 풀리지 않으면 3시간마다 다시.
-//   2) 하루 한 번 상태 요약(기본 09:10 KST, SLACK_REPORT_AT 으로 바꾼다).
+//   2) 하루 한 번 아침 점검(기본 09:10 KST, SLACK_REPORT_AT 으로 바꾼다). "지금 정상인가"만
+//      이 아니라 "지난 24시간 동안 계속 제대로 돌았는가"를 적는다 — 수집이 끊긴 구간, 오류
+//      알림 건수, 서점 원본 대조 결과, 서점이 순위를 덜 내줘 직전 순위를 유지한 구간
+//      (새벽 예스24), 못 받았다가 다시 받은 목록. 그 기록은 일이 생겼을 때만 state.day 에
+//      적어 두므로, 조용한 날에는 상태를 다시 쓰지 않는다.
 //   3) 수집기가 한동안 멈췄다가 다시 떴을 때, 얼마나 비었는지.
 //
 // "오류"로 치는 것과 그 기준(전부 아래 상수):
@@ -54,6 +58,23 @@ const REPEAT = 2;
 const SITE_TIMEOUT_MS = 15 * 1000;
 const DASHBOARD_TIMEOUT_MS = 30 * 1000;
 
+// 아침 점검에 적는 "지난 24시간" 기록(state.day)의 기준.
+//
+// 회차는 5분마다 시작한다. 성공한 회차의 시작 시각 사이가 8분 넘게 벌어지면 한 회차를
+// 건너뛴 것이라 적어 두고(요약에 "가장 오래 빈 때"로 나온다), 14분 넘게 벌어지면 두 회차
+// 이상 빈 것이라 "끊겼다"고 말한다. 순환을 갈아 끼우거나 코드를 올려 다시 켤 때 한 회차쯤
+// 비는 것은 설계된 일이라 끊김으로 치지 않는다.
+const GAP_NOTE_MS = 8 * MINUTE;
+const GAP_BREAK_MS = 14 * MINUTE;
+// 고정 목록이 직전의 4분의 3 이하로 줄어든 채 받아들여지면 적어 둔다. 절반 이하는
+// server.js(findHoldReason)가 붙들므로, 여기 걸리는 것은 그 사이이거나 12시간을 붙들다
+// 받아들인 경우다. 붙드는 장치를 비껴간 것이 있어도 아침에는 보이게 하려는 것이다.
+const SHRINK_NOTE_RATIO = 0.75;
+const SHRINK_NOTE_MIN = 20;
+// 같은 서점에서 30분 안에 이어진 일은 한 줄로 묶는다(새벽 예스24 일간 28개가 한 묶음).
+const CLUSTER_GAP_MS = 30 * MINUTE;
+const DAY_LOG_LIMIT = 400;
+
 const STORE_LABEL = { kyobo: "교보", yes24: "예스24", aladin: "알라딘" };
 const storeLabel = (id) => STORE_LABEL[id] || id;
 
@@ -79,8 +100,74 @@ function newState() {
     // 오류 알림을 보낸 시각들(지난 24시간 것만). 하루 요약에 건수로 적는다.
     sent: [],
     // 슬랙이 안 받아 못 보낸 복구 소식. 다음 회차에 다시 보낸다.
-    unsentResolved: []
+    unsentResolved: [],
+    // 아침 점검에 적을 지난 24시간의 일들.
+    day: newDay()
   };
+}
+
+function newDay() {
+  return {
+    // 이 기록을 적기 시작한 시각. 24시간이 안 됐으면 요약에 "언제부터"인지 밝힌다.
+    since: 0,
+    // 성공한 회차 사이가 벌어진 구간. { from, to }
+    gaps: [],
+    // 직전 값을 붙들었다가 새 값으로 바뀐 목록. { storeId, name, from, to }
+    held: [],
+    // 못 받았다가 다시 받은 목록. { storeId, name, from, to }
+    failed: [],
+    // 눈에 띄게 줄어든 채 받아들여진 고정 목록. { storeId, name, before, items, at }
+    shrunk: [],
+    // 순위 대조 검사. { at, status, ok, bad }
+    checks: []
+  };
+}
+
+function mergeDay(loaded) {
+  const base = newDay();
+
+  if (!loaded || typeof loaded !== "object") {
+    return base;
+  }
+
+  const list = (value) => (Array.isArray(value) ? value.filter((entry) => entry && typeof entry === "object") : []);
+
+  return {
+    since: Number(loaded.since) > 0 ? Number(loaded.since) : 0,
+    gaps: list(loaded.gaps),
+    held: list(loaded.held),
+    failed: list(loaded.failed),
+    shrunk: list(loaded.shrunk),
+    checks: list(loaded.checks)
+  };
+}
+
+// 같은 서점에서 시간이 이어진 기록을 한 묶음으로. [{ storeId, from, to, count }]
+function clusterByStore(entries) {
+  const sorted = [...entries].sort(
+    (a, b) => String(a.storeId).localeCompare(String(b.storeId)) || a.from - b.from
+  );
+  const groups = [];
+
+  for (const entry of sorted) {
+    const last = groups[groups.length - 1];
+
+    if (last && last.storeId === entry.storeId && entry.from <= last.to + CLUSTER_GAP_MS) {
+      last.to = Math.max(last.to, entry.to);
+      last.names.add(entry.name);
+    } else {
+      groups.push({
+        storeId: entry.storeId,
+        from: entry.from,
+        to: entry.to,
+        names: new Set([entry.name])
+      });
+    }
+  }
+
+  return groups
+    .map((group) => ({ storeId: group.storeId, from: group.from, to: group.to, count: group.names.size }))
+    .sort((a, b) => a.from - b.from);
 }
 
 function mergeState(loaded) {
@@ -100,7 +187,8 @@ function mergeState(loaded) {
     remote: { ...(loaded.remote || {}) },
     sent: Array.isArray(loaded.sent) ? loaded.sent : [],
     unsentResolved: Array.isArray(loaded.unsentResolved) ? loaded.unsentResolved : [],
-    lagDetail: Array.isArray(loaded.lagDetail) ? loaded.lagDetail : []
+    lagDetail: Array.isArray(loaded.lagDetail) ? loaded.lagDetail : [],
+    day: mergeDay(loaded.day)
   };
 }
 
@@ -229,6 +317,21 @@ function createNotifier(deps) {
 
   let state = newState();
   let savedJson = "";
+  // 마지막으로 성공한 회차가 시작한 시각. 수집기가 뜰 때는 저장소에 남은 마지막 수집
+  // 기록으로 채운다 — 그래야 수집기가 꺼져 있던 동안도 "빈 구간"으로 잡힌다.
+  let lastOkAt = 0;
+
+  // 지난 24시간보다 오래된 기록을 버린다.
+  function pruneDay(t) {
+    const day = state.day;
+    const recent = (at) => t - at < FORGET_MS;
+
+    day.gaps = day.gaps.filter((entry) => recent(entry.to)).slice(-DAY_LOG_LIMIT);
+    day.held = day.held.filter((entry) => recent(entry.to)).slice(-DAY_LOG_LIMIT);
+    day.failed = day.failed.filter((entry) => recent(entry.to)).slice(-DAY_LOG_LIMIT);
+    day.shrunk = day.shrunk.filter((entry) => recent(entry.at)).slice(-DAY_LOG_LIMIT);
+    day.checks = day.checks.filter((entry) => recent(entry.at)).slice(-DAY_LOG_LIMIT);
+  }
 
   async function safely(what, fn) {
     try {
@@ -253,6 +356,7 @@ function createNotifier(deps) {
   async function persist() {
     const t = now();
     state.sent = state.sent.filter((at) => t - at < FORGET_MS);
+    pruneDay(t);
     const json = JSON.stringify(state);
 
     if (json === savedJson) {
@@ -493,14 +597,50 @@ function createNotifier(deps) {
 
   function observeRound(observed, t) {
     state.streak.round = observed.roundOk ? 0 : state.streak.round + 1;
+    state.day.since = state.day.since || t;
 
     if (!observed.roundOk) {
       state.roundError = String(observed.roundError || "").slice(0, 200);
+    } else {
+      // 성공한 회차 사이가 벌어졌으면 적어 둔다. 실패한 회차는 "수집이 된 때"가 아니므로
+      // 건너뛴다 — 연달아 실패하면 그만큼 구간이 길어진다.
+      const startedAt = Number(observed.startedAt) > 0 ? Number(observed.startedAt) : t;
+
+      if (lastOkAt && startedAt - lastOkAt > GAP_NOTE_MS) {
+        state.day.gaps.push({ from: lastOkAt, to: startedAt });
+      }
+
+      lastOkAt = Math.max(lastOkAt, startedAt);
     }
 
     for (const entry of observed.fetched || []) {
       if (!entry || !entry.id) {
         continue;
+      }
+
+      const label = { storeId: entry.storeId, name: entry.name || entry.id };
+
+      if (entry.ok) {
+        // 풀린 것은 아침 점검에 적으려고 남긴다.
+        if (state.failing[entry.id]) {
+          state.day.failed.push({ ...label, from: state.failing[entry.id].since, to: t });
+        }
+
+        if (state.held[entry.id]) {
+          state.day.held.push({ ...label, from: state.held[entry.id].since, to: t });
+        }
+
+        const before = Number(entry.before);
+        const items = Number(entry.items);
+
+        if (
+          entry.fixed === true &&
+          before >= SHRINK_NOTE_MIN &&
+          Number.isFinite(items) &&
+          items <= before * SHRINK_NOTE_RATIO
+        ) {
+          state.day.shrunk.push({ ...label, before, items, at: t });
+        }
       }
 
       if (entry.held) {
@@ -614,14 +754,120 @@ function createNotifier(deps) {
     }
   }
 
+  // 지난 24시간(기록을 시작한 지 24시간이 안 됐으면 그때부터) 동안 있었던 일.
+  // troubled 는 "사람이 한 번 봐야 하는 일이 있었는가"다 — 끊긴 구간, 오류 알림, 순위
+  // 불일치, 크게 줄어든 목록. 직전 순위를 유지하다 바뀐 것과 못 받았다가 다시 받은 것은
+  // 장치가 제대로 일한 것이라 넣지 않는다.
+  function daySummary(t) {
+    pruneDay(t);
+
+    const day = state.day;
+    const since = day.since || t;
+    const whole = t - since >= FORGET_MS - 10 * MINUTE;
+    const from = whole ? t - FORGET_MS : since;
+    const label = whole ? "지난 24시간" : `${when(since, t)}부터 지금까지`;
+    const range = (entry) => `${when(entry.from, t)}~${when(entry.to, t)}`;
+    const lines = [];
+    let troubled = false;
+
+    const breaks = day.gaps.filter((gap) => gap.to - gap.from >= GAP_BREAK_MS);
+
+    if (breaks.length) {
+      troubled = true;
+      const shown = breaks.slice(-3).map((gap) => `${range(gap)}(${span(gap.to - gap.from)})`);
+      const more = breaks.length > 3 ? ` 외 ${breaks.length - 3}번` : "";
+      lines.push(`• 수집: *끊긴 구간 ${breaks.length}번* — ${shown.join(", ")}${more}`);
+    } else {
+      const longest = day.gaps.reduce((max, gap) => Math.max(max, gap.to - gap.from), 0);
+      lines.push(
+        `• 수집: 끊김 없이 돌았습니다${longest ? ` (가장 오래 빈 때 ${span(longest)})` : ""}`
+      );
+    }
+
+    const alerts = state.sent.filter((at) => at >= from && t - at < FORGET_MS).length;
+
+    if (alerts) {
+      troubled = true;
+    }
+
+    lines.push(`• 오류 알림: ${alerts ? `*${alerts}건* — 그때 보낸 알림을 봐 주세요` : "0건"}`);
+
+    if (day.checks.length) {
+      const bad = day.checks.filter((check) => check.status === 1).length;
+      const late = day.checks.filter((check) => check.status === 3).length;
+      const broken = day.checks.filter((check) => ![0, 1, 3].includes(check.status)).length;
+      const notes = [
+        bad ? `*불일치 ${bad}번*` : "불일치 없음",
+        late ? `일부 목록이 다음 수집을 기다리던 때 ${late}번` : "",
+        broken ? `검사를 못 돌린 때 ${broken}번` : ""
+      ].filter(Boolean);
+
+      if (bad) {
+        troubled = true;
+      }
+
+      lines.push(`• 서점 원본 대조: ${day.checks.length}번 검사 — ${notes.join(" · ")}`);
+    } else if (whole && state.rank) {
+      // 한 시간에 한 번 도는 검사가 하루 동안 한 번도 안 돌았다. 옛 결과를 오늘 것처럼 적지 않는다.
+      lines.push(
+        `• 서점 원본 대조: 이 기간에는 검사가 돌지 않았습니다 (마지막 검사 ${when(state.rank.at, t)})`
+      );
+    } else {
+      lines.push(rankSummary(t));
+    }
+
+    const heldGroups = clusterByStore(day.held);
+
+    for (const group of heldGroups.slice(-3)) {
+      lines.push(
+        `• 직전 순위 유지: ${storeLabel(group.storeId)} ${group.count}개 목록 ${range(group)} — 서점이 새 순위를 다 올리기 전이라 직전 순위를 보여 주다가, 올라온 뒤 바꿨습니다(정상)`
+      );
+    }
+
+    const holding = clusterByStore(
+      Object.values(state.held).map((entry) => ({ ...entry, from: entry.since, to: t }))
+    );
+
+    for (const group of holding) {
+      lines.push(
+        `• 지금 직전 순위 유지 중: ${storeLabel(group.storeId)} ${group.count}개 목록 (${when(group.from, t)}부터)`
+      );
+    }
+
+    const failedGroups = clusterByStore(day.failed);
+
+    for (const group of failedGroups.slice(-3)) {
+      lines.push(
+        `• 못 받았다가 다시 받은 목록: ${storeLabel(group.storeId)} ${group.count}개 (${range(group)})`
+      );
+    }
+
+    if (day.shrunk.length) {
+      troubled = true;
+      const shown = day.shrunk
+        .slice(-3)
+        .map(
+          (entry) =>
+            `${storeLabel(entry.storeId)} ${escapeSlack(entry.name)} ${entry.before}권→${entry.items}권(${when(entry.at, t)})`
+        );
+      const more = day.shrunk.length > 3 ? ` 외 ${day.shrunk.length - 3}개` : "";
+      lines.push(`• *크게 줄어든 채 들어온 목록 ${day.shrunk.length}개*: ${shown.join(", ")}${more}`);
+    }
+
+    return { label, lines, troubled };
+  }
+
   async function composeStatus(t) {
     const open = Object.values(state.open);
+    const day = daySummary(t);
     const lines = [];
 
     lines.push(
       open.length
         ? `⚠️ *도서 순위 대시보드 — 확인이 필요한 오류 ${open.length}건* (${dateTime(t)} 기준)`
-        : `✅ *도서 순위 대시보드 정상* (${dateTime(t)} 기준)`
+        : day.troubled
+          ? `🟡 *도서 순위 대시보드 — 지금은 정상, 그동안 확인할 일이 있었습니다* (${dateTime(t)} 기준)`
+          : `✅ *도서 순위 대시보드 정상* (${dateTime(t)} 기준)`
     );
 
     for (const c of open) {
@@ -629,6 +875,11 @@ function createNotifier(deps) {
       lines.push(`   ${c.detail}`);
     }
 
+    lines.push("");
+    lines.push(`*${day.label}*`);
+    lines.push(...day.lines);
+    lines.push("");
+    lines.push("*지금*");
     lines.push(
       `• 수집: ${intervalMinutes}분마다 도는 중 · 방금 회차 ${state.streak.round ? "실패" : "정상"}`
     );
@@ -645,11 +896,6 @@ function createNotifier(deps) {
       );
     }
 
-    lines.push(rankSummary(t));
-
-    const recent = state.sent.filter((at) => t - at < FORGET_MS).length;
-    lines.push(`• 지난 24시간 오류 알림: ${recent}건`);
-
     return lines.join("\n") + footer();
   }
 
@@ -659,7 +905,7 @@ function createNotifier(deps) {
     if (!state.announced) {
       const hello =
         "🔔 *슬랙 알림이 연결됐습니다*\n" +
-        `오류가 생기면 바로 알리고, 매일 ${reportAt.join(", ")}에 상태 요약을 보냅니다.\n\n`;
+        `오류가 생기면 바로 알리고, 매일 ${reportAt.join(", ")}에 지난 하루 동안 수집이 제대로 됐는지 정리해 보냅니다.\n\n`;
 
       if (await send(hello + (await composeStatus(t)), "연결 인사")) {
         state.announced = true;
@@ -677,6 +923,30 @@ function createNotifier(deps) {
     }
   }
 
+  // 마지막으로 수집이 돈 시각. 저장소에 남는 수집 기록(collect-heartbeat)을 먼저 보고,
+  // 그걸 못 읽으면 화면 서버가 알려 주는 값으로 갈음한다. 둘 다 안 되면 NaN.
+  async function lastCollectedAt() {
+    if (deps.lastCollectedAt) {
+      try {
+        const at = Number(await deps.lastCollectedAt());
+
+        if (Number.isFinite(at) && at > 0) {
+          return at;
+        }
+      } catch (error) {
+        // 아래 화면 서버 값으로 넘어간다.
+      }
+    }
+
+    if (!baseUrl) {
+      return NaN;
+    }
+
+    const meta = await fetchJson(`${baseUrl}/api/dashboard/meta`, SITE_TIMEOUT_MS);
+
+    return meta.ok ? Date.parse((meta.body && meta.body.lastCheckedAt) || "") : NaN;
+  }
+
   // ── 밖으로 내놓는 것 ──────────────────────────────────────────────────
 
   return {
@@ -690,16 +960,20 @@ function createNotifier(deps) {
       });
 
       await safely("공백 확인", async () => {
-        // 처음 연결할 때는 지난 공백을 알리지 않는다. 인사가 먼저다.
-        if (!baseUrl || !state.announced) {
+        const t = now();
+        state.day.since = state.day.since || t;
+
+        const last = await lastCollectedAt();
+
+        if (!Number.isFinite(last) || last <= 0 || last > t) {
           return;
         }
 
-        const t = now();
-        const meta = await fetchJson(`${baseUrl}/api/dashboard/meta`, SITE_TIMEOUT_MS);
-        const last = Date.parse((meta.body && meta.body.lastCheckedAt) || "");
+        // 수집기가 꺼져 있던 동안도 첫 회차에서 "빈 구간"으로 잡히게 한다(observeRound).
+        lastOkAt = last;
 
-        if (!meta.ok || !Number.isFinite(last) || t - last <= GAP_LIMIT_MS) {
+        // 처음 연결할 때는 지난 공백을 알리지 않는다. 인사가 먼저다.
+        if (!state.announced || t - last <= GAP_LIMIT_MS) {
           return;
         }
 
@@ -748,6 +1022,7 @@ function createNotifier(deps) {
           ok: report && Number.isFinite(report.fixedOk) ? report.fixedOk : null,
           bad: report ? mismatches.length : null
         };
+        state.day.checks.push({ ...state.rank });
 
         if (check.status === 1) {
           const shown = mismatches.slice(0, 5).map((line) => escapeSlack(line));
@@ -836,6 +1111,9 @@ function buildCollectorNotifier(server) {
     runUrl,
     reportAt: process.env.SLACK_REPORT_AT || "",
     intervalMinutes: server.COLLECT_INTERVAL_MINUTES,
+    async lastCollectedAt() {
+      return Date.parse((await server.readCollectHeartbeat()) || "");
+    },
     async loadState() {
       const entry = await server.readPersistedSource(STATE_ID);
       return entry && entry.payload ? entry.payload.state : null;

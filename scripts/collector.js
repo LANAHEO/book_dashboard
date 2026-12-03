@@ -447,6 +447,7 @@ async function main() {
     touchAliveFile();
 
     await notifier.afterRound({
+      startedAt: roundStartedAt,
       roundOk,
       roundError,
       fetched: stats.fetched,
