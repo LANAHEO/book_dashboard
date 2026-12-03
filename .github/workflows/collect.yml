@@ -49,6 +49,7 @@ on:
   #
   # 문서나 화면(public/)만 고친 푸시에는 켜지 않는다 — 수집기가 읽는 파일만 적는다.
   # 새 실행이 뜨면 아래 concurrency 가 돌고 있던 순환을 끊으므로 수집기는 늘 하나다.
+  # 커밋 글에 [no-sweep] 을 넣으면 다시 켜되 전부 새로 받지는 않는다(아래 FIRST_SCOPE).
   push:
     branches: [main]
     paths:
@@ -119,11 +120,17 @@ jobs:
           # 오류와 하루 요약을 보낼 슬랙 주소(scripts/notifier.js). 비어 있으면 알림만 꺼지고
           # 수집은 그대로 돈다. 이 리포는 공개라 주소는 반드시 시크릿으로만 둔다.
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
-          # 하루 요약을 보낼 한국 시각. "09:10" 또는 "09:10,18:00". 비우면 09:10.
+          # 아침 점검을 보낼 한국 시각. "08:00" 또는 "08:00,18:00". 비우면 08:00.
           SLACK_REPORT_AT: ${{ vars.SLACK_REPORT_AT }}
           # 코드가 바뀌어 다시 켜질 때(push)는 전부 새로 받는다. 옛 코드가 저장한 목록을
           # 새 코드로 한 번 갈아 끼워야 고친 것이 화면에 바로 나온다.
-          FIRST_SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || ((github.event_name == 'push' || github.event.schedule == '20 */6 * * *') && 'all' || 'realtime') }}
+          #
+          # 단 커밋 글에 [no-sweep] 이 있으면 다시 켜기만 하고 전수 수집은 하지 않는다.
+          # 목록을 받고 저장하는 방식과 무관한 수정(알림 시각·문구 따위)에 쓴다 — 전수 수집
+          # 한 번은 서점 세 곳에 요청 수백 건이라, 하루에 몇 번씩 올리며 매번 훑으면 서점이
+          # 막는다(2026-09 에 알라딘이 실제로 403 으로 막았다). 2026-12-03 에는 한 시간 사이
+          # 세 번을 훑었다.
+          FIRST_SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || (((github.event_name == 'push' && !contains(github.event.head_commit.message, '[no-sweep]')) || github.event.schedule == '20 */6 * * *') && 'all' || 'realtime') }}
           RUN_MINUTES: ${{ inputs.minutes }}
         run: |
           # GitHub 은 이 블록을 `bash -e` 로 돌린다. -e 가 켜져 있으면 0 이 아닌 값을
