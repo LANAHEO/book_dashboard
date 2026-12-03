@@ -4,7 +4,7 @@
 //
 // 보내는 것은 세 가지다.
 //   1) 오류가 생긴 순간 한 번, 풀린 순간 한 번(복구). 풀리지 않으면 3시간마다 다시.
-//   2) 하루 한 번 아침 점검(기본 09:10 KST, SLACK_REPORT_AT 으로 바꾼다). "지금 정상인가"만
+//   2) 하루 한 번 아침 점검(기본 08:00 KST, SLACK_REPORT_AT 으로 바꾼다). "지금 정상인가"만
 //      이 아니라 "지난 24시간 동안 계속 제대로 돌았는가"를 적는다 — 수집이 끊긴 구간, 오류
 //      알림 건수, 서점 원본 대조 결과, 서점이 순위를 덜 내줘 직전 순위를 유지한 구간
 //      (새벽 예스24), 못 받았다가 다시 받은 목록. 그 기록은 일이 생겼을 때만 state.day 에
@@ -97,6 +97,9 @@ function newState() {
     lagDetail: [],
     rank: null,
     lastReportSlot: "",
+    // 지금 도는 수집기가 쓰는 요약 시각. 알림에는 쓰지 않는다 — 시각을 바꾼 뒤 수집기가
+    // 새 설정으로 떴는지 저장소에서 확인하려고 적어 둔다.
+    reportAt: "",
     // 오류 알림을 보낸 시각들(지난 24시간 것만). 하루 요약에 건수로 적는다.
     sent: [],
     // 슬랙이 안 받아 못 보낸 복구 소식. 다음 회차에 다시 보낸다.
@@ -237,7 +240,12 @@ function span(ms) {
   return rest ? `${hours}시간 ${rest}분` : `${hours}시간`;
 }
 
-// "09:10" 또는 "09:10,18:00". 못 읽으면 09:10 하나.
+// "08:00" 또는 "08:00,18:00". 못 읽으면 08:00 하나.
+//
+// 처음에는 09:10 이었다(09시 전수 수집 직후). 2026-12-03 에 사용자가 "늦다, 8시로"라고 해서
+// 옮겼다. 새벽에 붙든 예스24 일간은 그 전에 새 순위로 바뀌어 있을 시각이다(예스24 집계는
+// 05시 전에 끝나 있었고, 스냅샷은 새벽에도 한 시간에 두 번쯤 다시 만든다). 아직 붙들고
+// 있으면 요약의 "지금 직전 순위 유지 중" 줄에 나온다.
 function parseReportAt(value) {
   const slots = String(value || "")
     .split(",")
@@ -248,11 +256,11 @@ function parseReportAt(value) {
       return `${two(h)}:${two(m)}`;
     });
 
-  return slots.length ? [...new Set(slots)].sort() : ["09:10"];
+  return slots.length ? [...new Set(slots)].sort() : ["08:00"];
 }
 
 // 지금 보내야 하는 요약 자리. 자리 시각이 지났고 3시간이 안 됐으면 그 자리다 —
-// 수집기가 09:10 에 마침 갈아 끼워지는 중이어도 뜨는 대로 보내고, 오후에 처음 뜬
+// 수집기가 그 시각에 마침 갈아 끼워지는 중이어도 뜨는 대로 보내고, 오후에 처음 뜬
 // 수집기가 아침 요약을 뒤늦게 보내지는 않는다.
 function dueReportSlot(nowMs, reportAt) {
   let best = null;
@@ -955,6 +963,8 @@ function createNotifier(deps) {
       await safely("상태 읽기", async () => {
         state = mergeState(await deps.loadState());
         savedJson = JSON.stringify(state);
+        // savedJson 을 잡은 뒤에 바꾼다. 달라졌으면 첫 회차에서 저장된다.
+        state.reportAt = reportAt.join(",");
         const open = Object.keys(state.open).length;
         log(`    알림  슬랙 알림 켜짐 — 열려 있는 오류 ${open}건 · 요약 ${reportAt.join(", ")} KST`);
       });

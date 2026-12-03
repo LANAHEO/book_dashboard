@@ -58,7 +58,7 @@ Active CPU 4시간을 수집이 6시간 25분 써서다. 원인은 두 가지였
 - 시크릿 `COLLECT_SECRET`: Vercel 환경변수 `COLLECT_SECRET`과 같은 값(알라딘 수집 요청 인증)
 - 변수 `DASHBOARD_BASE_URL`: 배포 주소. 알라딘 수집 요청과 순위 대조 검사가 쓴다.
 - 시크릿 `SLACK_WEBHOOK_URL`(선택): 오류·하루 요약을 받을 슬랙 Incoming Webhook 주소. 없으면 알림만 꺼진다([DEPLOY.md "슬랙 알림"](DEPLOY.md#슬랙-알림)).
-- 변수 `SLACK_REPORT_AT`(선택): 하루 요약 시각(한국 시간). 비우면 `09:10`.
+- 변수 `SLACK_REPORT_AT`(선택): 아침 점검 시각(한국 시간). 비우면 `08:00`.
 
 `/api/collect`(전체 수집 + 스냅샷)는 Vercel에서 409로 거절한다.
 
