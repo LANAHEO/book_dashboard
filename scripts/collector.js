@@ -230,13 +230,18 @@ function describeResult(result) {
 // 서점 따라가기(server.js followStores)가 이 회차에 한 일을 한 줄로. 한 일이 없으면 "".
 //   교보 일간(2026.12.03) 바뀜 → 분야 27개 · 새로 27 · 뒤처진 것 7 · 재확인 20 · 실패 1
 function describeFollow(follow) {
-  if (!follow) {
+  if (!follow || typeof follow !== "object") {
     return "";
   }
 
   const parts = [];
 
-  for (const flip of follow.flips || []) {
+  // Vercel 이 돌려준 값일 수 있다. 모양이 어긋난 답 하나로 수집 순환이 죽으면 안 된다.
+  for (const flip of Array.isArray(follow.flips) ? follow.flips : []) {
+    if (!flip || !flip.label) {
+      continue;
+    }
+
     parts.push(
       `${flip.label}${flip.stamp ? `(${flip.stamp})` : ""} 바뀜${flip.members ? ` → 분야 ${flip.members}개` : ""}`
     );
@@ -272,7 +277,10 @@ function describeLate(late) {
     return "";
   }
 
-  const shown = late.slice(0, 5).map((entry) => `[${STORE_LABEL[entry.storeId] || entry.storeId}] ${entry.name}`);
+  const shown = late
+    .slice(0, 5)
+    .filter(Boolean)
+    .map((entry) => `[${STORE_LABEL[entry.storeId] || entry.storeId}] ${entry.name}`);
 
   return `${late.length}개 — ${shown.join(", ")}${late.length > 5 ? ` 외 ${late.length - 5}개` : ""}`;
 }
@@ -307,7 +315,8 @@ async function collectRemoteRows(scope) {
     let line;
     let ok = false;
     let follow = null;
-    let late = [];
+    // 전수 수집에서 놓친 변화. 답을 못 받았으면 null 로 둔다 — "없었다"([])와 다르다.
+    let late = null;
 
     try {
       const response = await fetch(
@@ -322,7 +331,7 @@ async function collectRemoteRows(scope) {
       const what = scope === "all" ? "전부 받음" : body.changed ? "바뀜, 다시 받음" : "같음";
       line = `HTTP ${response.status} · ${((body.elapsedMs || 0) / 1000).toFixed(1)}초 · ${ok ? what : body.error || "실패"}`;
       follow = body.follow && typeof body.follow === "object" ? body.follow : null;
-      late = Array.isArray(body.late) ? body.late : [];
+      late = ok && Array.isArray(body.late) ? body.late : null;
     } catch (error) {
       line = `요청 실패 — ${error.message}`;
     }
@@ -330,14 +339,19 @@ async function collectRemoteRows(scope) {
     remoteFailStreak = ok ? 0 : remoteFailStreak + 1;
     console.log(`${stamp()} vercel:${store.padEnd(6)} scope=${scope.padEnd(8)} ${line}`);
 
-    const followed = describeFollow(follow);
+    try {
+      const followed = describeFollow(follow);
 
-    if (followed) {
-      console.log(`    따라감 ${followed}`);
-    }
+      if (followed) {
+        console.log(`    따라감 ${followed}`);
+      }
 
-    if (late.length) {
-      console.log(`    늦게 찾음 ${describeLate(late)}`);
+      if (late && late.length) {
+        console.log(`    늦게 찾음 ${describeLate(late)}`);
+      }
+    } catch (error) {
+      // 적는 것이 실패해도 수집은 그대로 간다.
+      console.error(`${stamp()} vercel:${store} 따라가기 결과를 적지 못했다:`, error.message);
     }
 
     results.push({ store, ok, line, follow, late });
@@ -477,12 +491,24 @@ async function main() {
     let roundOk = false;
     let roundError = "";
     let follow = null;
-    let late = [];
+    // 전수 수집에서 놓친 변화. 견주지 못했으면 null 로 둔다 — "없었다"([])와 다르다.
+    let late = null;
     console.log(`${stamp()} ▶ 회차 #${round} 시작 scope=${scope}`);
     server.takeRoundStats(); // 회차 사이에 쌓인 것은 버리고 이 회차 것만 센다.
 
     // 알라딘을 먼저 받아 둔다. 그래야 바로 뒤의 스냅샷이 이번 회차의 알라딘을 싣는다.
-    const remote = await collectRemoteRows(scope);
+    // 여기서 무엇이 잘못돼도 순환은 죽지 않는다 — 이 회차의 교보·예스24 는 그대로 받는다.
+    const remote = await collectRemoteRows(scope).catch((error) => {
+      console.error(`${stamp()} Vercel 수집 요청을 처리하지 못했다:`, error);
+
+      return REMOTE_STORES.map((store) => ({
+        store,
+        ok: false,
+        line: `요청 실패 — ${(error && error.message) || error}`,
+        follow: null,
+        late: null
+      }));
+    });
 
     try {
       const result = await server.runCollection({ scope });
@@ -493,7 +519,7 @@ async function main() {
       );
       failStreak = roundOk ? 0 : failStreak + 1;
       follow = result.follow || null;
-      late = Array.isArray(result.late) ? result.late : [];
+      late = Array.isArray(result.late) ? result.late : null;
 
       const followed = describeFollow(follow);
 
@@ -501,7 +527,7 @@ async function main() {
         console.log(`    따라감 ${followed}`);
       }
 
-      if (late.length) {
+      if (late && late.length) {
         console.log(`    늦게 찾음 ${describeLate(late)}`);
       }
     } catch (error) {
@@ -540,7 +566,10 @@ async function main() {
       // 서점 따라가기가 한 일과, 전수 수집이 그제야 찾은 변화. 아침 점검에 적는다.
       follow: [follow, ...remote.map((entry) => entry.follow)].filter(Boolean),
       sweep: scope === "all" && roundOk,
-      late: [...late, ...remote.flatMap((entry) => entry.late || [])]
+      // 맡은 서점과 Vercel(알라딘) 양쪽을 다 견줬을 때만 true. 한쪽이라도 못 견줬으면
+      // 아침 점검이 "놓친 변화 없음"이라고 적지 않는다.
+      compared: Array.isArray(late) && remote.every((entry) => Array.isArray(entry.late)),
+      late: [...(late || []), ...remote.flatMap((entry) => entry.late || [])]
     });
 
     if (args.once) {
