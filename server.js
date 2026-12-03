@@ -1829,23 +1829,205 @@ function releaseHostSlot(host) {
   queue.active -= 1;
 }
 
+// ── 서점 보호 ────────────────────────────────────────────────────────────
+// 서점을 1분마다 들여다보게 된 뒤로(2026-12-03) 차단당하지 않는 것이 더 중요해졌다.
+// 동시 요청 수 제한에 더해 두 가지를 둔다. 둘 다 "덜 보내고, 싫다는 신호가 오면 물러난다"
+// 이다 — 서점의 제한을 피해 가는 장치가 아니다.
+//
+// 1) 요청 사이 간격(HOST_MIN_GAP_MS). 동시 요청 수만 묶어 두면 전수 수집 때 서점 하나에
+//    수백 쪽이 쉬지 않고 나간다(예스24 84개 목록 × 5쪽). 요청을 시작하는 간격을 벌려 고르게
+//    편다. 평소 회차는 서점마다 서너 건이라 달라지는 것이 거의 없다.
+// 2) 쉬기. 서점이 막는 신호(403·429, 또는 잇단 5xx·시간 초과)를 보내면 그 서점에는 한동안
+//    아무것도 보내지 않는다. 막힌 서점을 1분마다 다시 두드리면 잠깐의 제한이 긴 차단으로
+//    번진다(2026-09-16 알라딘 403). 쉬는 시간은 거듭될수록 늘리고(HOST_REST_STEPS_MS),
+//    서점이 Retry-After 로 더 길게 알려 주면 그것을 따른다. 쉬는 동안의 요청은 서점에 가지
+//    않고 바로 실패한다 — 화면에는 직전 순위가 남고, 실패가 이어지면 슬랙 알림이 간다.
+//    쉬고 난 뒤 첫 요청들이 또 막히면 바로 다음 단계로 더 길게 쉰다.
+//
+// 요청마다 새로 뜰 수 있는 프로세스(Vercel)는 이 기억이 이어진다는 보장이 없다. 그래서 쉬는
+// 서점을 수집 결과에 실어 보내고(restingHosts), 오래 떠 있는 수집기가 그동안 부르지 않는다
+// (scripts/collector.js 의 remoteRestUntil).
+const HOST_MIN_GAP_MS = 300;
+const HOST_BLOCK_STATUSES = new Set([403, 429]);
+// 막는 응답이 연달아 이만큼 오면 쉰다(사이에 정상 응답이 하나라도 있으면 다시 센다).
+const HOST_BLOCK_STRIKES = 2;
+// 5xx·시간 초과·접속 오류가 연달아 이만큼 오면 쉰다 — 서점이 느리거나 내려간 것이다.
+const HOST_SOFT_STRIKES = 6;
+const HOST_REST_STEPS_MS = [2, 5, 15, 30].map((minutes) => minutes * 60 * 1000);
+const HOST_REST_MAX_MS = 60 * 60 * 1000;
+// 마지막으로 쉰 뒤 이만큼 조용했으면 단계를 처음으로 되돌린다.
+const HOST_REST_FORGET_MS = 60 * 60 * 1000;
+
+const hostGuards = new Map();
+
+function getHostGuard(host) {
+  if (!hostGuards.has(host)) {
+    hostGuards.set(host, {
+      nextStartAt: 0,
+      block: 0,
+      soft: 0,
+      level: 0,
+      restUntil: 0,
+      probing: false,
+      reason: ""
+    });
+  }
+
+  return hostGuards.get(host);
+}
+
+function startHostRest(host, reason, retryAfterMs = 0) {
+  const guard = getHostGuard(host);
+  const now = Date.now();
+
+  // 같은 순간에 나가 있던 요청들이 줄줄이 막혀도 한 번만 센다.
+  if (guard.restUntil > now) {
+    return;
+  }
+
+  if (guard.restUntil && now - guard.restUntil > HOST_REST_FORGET_MS) {
+    guard.level = 0;
+  }
+
+  const step = HOST_REST_STEPS_MS[Math.min(guard.level, HOST_REST_STEPS_MS.length - 1)];
+  const rest = Math.min(HOST_REST_MAX_MS, Math.max(step, retryAfterMs || 0));
+
+  guard.level += 1;
+  guard.restUntil = now + rest;
+  guard.reason = reason;
+  guard.block = 0;
+  guard.soft = 0;
+  guard.probing = true;
+
+  const until = new Date(guard.restUntil + 9 * HOUR_MS).toISOString().slice(11, 16);
+  console.warn(`[guard] ${host} — ${reason}. ${Math.round(rest / 60000)}분 쉰다(${until} KST 까지).`);
+}
+
+function noteHostAnswer(host, outcome, detail = {}) {
+  const guard = getHostGuard(host);
+
+  if (outcome === "ok") {
+    guard.block = 0;
+    guard.soft = 0;
+    guard.probing = false;
+    return;
+  }
+
+  if (outcome === "block") {
+    guard.block += 1;
+
+    if (guard.probing || guard.block >= HOST_BLOCK_STRIKES || detail.retryAfterMs > 0) {
+      startHostRest(host, `서점이 요청을 거절했다(HTTP ${detail.status})`, detail.retryAfterMs);
+    }
+
+    return;
+  }
+
+  guard.soft += 1;
+
+  if (guard.soft >= (guard.probing ? 2 : HOST_SOFT_STRIKES)) {
+    startHostRest(host, `서점이 잇달아 답하지 않았다(${detail.message || "응답 없음"})`);
+  }
+}
+
+// 쉬는 중이면 서점에 가지 않고 바로 실패한다.
+function assertHostAwake(host) {
+  const guard = hostGuards.get(host);
+
+  if (guard && guard.restUntil > Date.now()) {
+    const until = new Date(guard.restUntil + 9 * HOUR_MS).toISOString().slice(11, 16);
+
+    throw new Error(`서점 보호를 위해 쉬는 중(${until} KST 까지) — ${guard.reason}`);
+  }
+}
+
+async function waitHostGap(host) {
+  const guard = getHostGuard(host);
+  const now = Date.now();
+
+  // 줄이 아무리 길어도 동시 요청 수 × 간격을 넘겨 기다릴 일은 없다. 그보다 멀리 잡혀 있으면
+  // 시계가 뒤로 간 것이다 — 그 시각까지 기다리지 않고 지금부터 다시 센다.
+  if (guard.nextStartAt - now > HOST_MIN_GAP_MS * (hostConcurrency(host) + 1)) {
+    guard.nextStartAt = 0;
+  }
+
+  const startAt = Math.max(now, guard.nextStartAt);
+
+  guard.nextStartAt = startAt + HOST_MIN_GAP_MS;
+
+  if (startAt > now) {
+    await new Promise((resolve) => setTimeout(resolve, startAt - now));
+  }
+}
+
+// Retry-After 는 초이거나 날짜다. 읽을 수 없으면 0.
+function parseRetryAfterMs(value) {
+  if (!value) {
+    return 0;
+  }
+
+  const seconds = Number(value);
+
+  if (Number.isFinite(seconds)) {
+    return Math.max(0, seconds * 1000);
+  }
+
+  const at = Date.parse(value);
+
+  return Number.isFinite(at) ? Math.max(0, at - Date.now()) : 0;
+}
+
+// 지금 쉬고 있는 서점. 수집 결과에 실어 보낸다.
+function restingHosts() {
+  const now = Date.now();
+
+  return [...hostGuards.entries()]
+    .filter(([, guard]) => guard.restUntil > now)
+    .map(([host, guard]) => ({ host, until: guard.restUntil, reason: guard.reason }));
+}
+
 async function fetchText(url, headers = {}) {
   const host = new URL(url).host;
+  assertHostAwake(host);
   await acquireHostSlot(host);
 
   try {
-    const response = await fetch(url, {
-      headers: createHeaders(headers),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
-    });
-    const text = await response.text();
+    // 줄 서 있는 동안 쉬기 시작했을 수 있다.
+    assertHostAwake(host);
+    await waitHostGap(host);
+
+    let response;
+    let text;
+
+    try {
+      response = await fetch(url, {
+        headers: createHeaders(headers),
+        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS)
+      });
+      text = await response.text();
+    } catch (error) {
+      noteHostAnswer(host, "soft", {
+        message: String((error && error.message) || error).slice(0, 80)
+      });
+      throw error;
+    }
 
     if (!response.ok) {
+      if (HOST_BLOCK_STATUSES.has(response.status)) {
+        noteHostAnswer(host, "block", {
+          status: response.status,
+          retryAfterMs: parseRetryAfterMs(response.headers.get("retry-after"))
+        });
+      } else if (response.status >= 500) {
+        noteHostAnswer(host, "soft", { message: `HTTP ${response.status}` });
+      }
+
       throw new Error(
         `HTTP ${response.status} ${response.statusText}: ${text.slice(0, 180)}`
       );
     }
 
+    noteHostAnswer(host, "ok");
     return text;
   } finally {
     releaseHostSlot(host);
@@ -3563,6 +3745,99 @@ const UNCHANGED_WRITE_MS = 4.5 * 60 * 1000;
 // 움직이므로 따로 적어 둔다.
 const persistedAt = new Map();
 
+// 받다가 실패한 목록과 그때({ first, last, tries }). 다시 받는 데 성공하면 지운다.
+//
+// 실패는 저장된 행을 건드리지 않아서 행만 봐서는 "방금 못 받았다"를 알 수 없다. 그래서
+// 이것만은 프로세스가 기억한다. 예전에는 전수 수집에서 한 쪽이 시간 초과로 실패한 목록이
+// "20분 뒤 처음 스냅샷을 다시 만들 때"까지 — 첫 화면이 바뀔 일이 없으면 한 시간 가까이 —
+// 못 받은 채로 남았다(2026-12-03 15:05 예스24 건강 취미 일간). 이제는
+//   1) 전수 수집이 끝난 자리에서 한 번 더 받고(retrySweepFailures),
+//   2) 그래도 안 되면 다음 회차들이 아래 간격으로 다시 받는다(followStores 의 retry).
+const fetchFailedAt = new Map();
+// 실패한 목록을 다시 받기까지 쉬는 시간. 한 번 삐끗한 것은 2분 뒤에 바로 다시 받고, 거듭
+// 실패하면 간격을 벌린다 — 답하지 않는 서점을 회차마다 두드리지 않는다. 슬랙 알림은 같은
+// 목록이 5분 가까이 연달아 실패했을 때 가므로(scripts/notifier.js), 이 간격이면 세 번째
+// 실패(7분째)에 알림이 간다.
+const FETCH_RETRY_STEPS_MS = [2, 5, 20].map((minutes) => minutes * 60 * 1000);
+// 전수 수집 끝에 다시 받는 목록 수의 상한(서점 하나). 이보다 많이 실패했으면 서점이 막았거나
+// 느린 것이라 그 자리에서 더 두드리지 않는다.
+const SWEEP_RETRY_LIMIT = 8;
+// 전수 수집이 이보다 오래 걸렸으면 끝에 다시 받지 않는다(Vercel 의 요청 시간 한도 안에서 끝낸다).
+const SWEEP_RETRY_BUDGET_MS = 200 * 1000;
+
+function noteFetchFailure(id) {
+  const now = Date.now();
+  const failure = fetchFailedAt.get(id);
+
+  fetchFailedAt.set(id, {
+    first: failure ? failure.first : now,
+    last: now,
+    tries: failure ? failure.tries + 1 : 1
+  });
+}
+
+function fetchRetryWaitMs(id) {
+  const failure = fetchFailedAt.get(id);
+  const tries = Math.max(1, failure ? failure.tries : 1);
+
+  return FETCH_RETRY_STEPS_MS[Math.min(tries, FETCH_RETRY_STEPS_MS.length) - 1];
+}
+
+// 수집기가 다시 떴을 때, 직전 프로세스가 못 받고 있던 목록을 넘겨받는다(알림 상태에 남아
+// 있다 — scripts/collector.js). 첫 회차가 바로 다시 받는다. 받아 둔 개수를 돌려준다.
+function rememberFailedSources(ids) {
+  let count = 0;
+
+  for (const id of Array.isArray(ids) ? ids : []) {
+    const definition = sourceById.get(id);
+
+    if (!definition || !ownsStore(definition.storeId) || fetchFailedAt.has(id)) {
+      continue;
+    }
+
+    fetchFailedAt.set(id, { first: 0, last: 0, tries: 1 });
+    count += 1;
+  }
+
+  return count;
+}
+
+// 전수 수집 안에서 실패한 목록을, 전수 수집이 끝난 자리에서 한 번 더 받는다. 전수 수집은
+// 서점 하나에 수백 쪽을 잇달아 묻는 때라 한두 쪽의 시간 초과가 흔하고, 다 끝난 뒤에 다시
+// 물으면 대개 받는다. 요청 하나 동안만 서점을 맡는 프로세스(Vercel)도 같은 요청 안에서 하는
+// 일이라 기억이 이어지는지와 무관하다.
+async function retrySweepFailures(sweepStartedAt) {
+  if (Date.now() - sweepStartedAt > SWEEP_RETRY_BUDGET_MS) {
+    return { tried: 0, recovered: 0 };
+  }
+
+  const byStore = new Map();
+
+  for (const [id, failure] of fetchFailedAt) {
+    const definition = sourceById.get(id);
+
+    if (!definition || failure.last < sweepStartedAt || !ownsStore(definition.storeId)) {
+      continue;
+    }
+
+    const list = byStore.get(definition.storeId) || [];
+    list.push(id);
+    byStore.set(definition.storeId, list);
+  }
+
+  const ids = [...byStore.values()].filter((list) => list.length <= SWEEP_RETRY_LIMIT).flat();
+  const results = await Promise.all(
+    ids.map((id) =>
+      loadSource(id, { force: true }).then(
+        (payload) => !payload.stale && !payload.error,
+        () => false
+      )
+    )
+  );
+
+  return { tried: ids.length, recovered: results.filter(Boolean).length };
+}
+
 // 저장된 값과 견줘 "확인한 시각" 말고는 달라진 것이 없는가.
 function sameStoredValue(previous, payload) {
   return (
@@ -3650,6 +3925,8 @@ async function loadSource(id, options = {}) {
         items: (result.items || []).length,
         held: holdReason
       });
+      // 서점이 답은 했다. 실패가 아니라서 실패로 다시 받지 않는다(붙든 목록은 제 간격이 있다).
+      fetchFailedAt.delete(id);
       cache.set(id, { payload: held, expiresAt: retryAt });
 
       return {
@@ -3665,6 +3942,7 @@ async function loadSource(id, options = {}) {
       before: previous && Array.isArray(previous.items) ? previous.items.length : null,
       fixed: definition.realtime !== true && definition.derived !== true
     });
+    fetchFailedAt.delete(id);
     const payload = buildPayload(definition, result, { previous });
     cache.set(id, {
       payload,
@@ -3701,8 +3979,10 @@ async function loadSource(id, options = {}) {
       error: message.replace(/\s+/g, " ").slice(0, 200),
       fallback: cached ? "메모리 값" : persisted ? "저장된 값" : "없음"
     });
+    noteFetchFailure(id);
 
-    // 실패한 목록은 잠시 뒤에 다시 받아 본다.
+    // 실패한 목록은 잠시 뒤에 다시 받아 본다. 수집기 회차가 1~2분 뒤부터 다시 받는 것이
+    // 먼저이고(fetchFailedAt), 아래는 그 길이 닿지 않을 때의 마지막 받침이다.
     //
     // 대신 쓰는 값의 유효 기간이 아직 길게 남아 있을 때가 문제였다 — 전수 수집이 멀쩡한
     // 목록을 다시 받다가 한 쪽이 시간 초과로 실패한 경우다. 그대로 두면 그 목록은 다음
@@ -4671,9 +4951,14 @@ const FOLLOW_ROTATE_LIMIT = {
 };
 // 한 회차에 서점 하나에서 다시 받을 목록 수의 상한. 넘친 것은 다음 회차가 받는다.
 const FOLLOW_ROUND_LIMIT = { kyobo: 60, yes24: 30, aladin: 40 };
-// 따라가다 실패한 목록은 이만큼 쉬었다 다시 받는다. 실패한 목록을 다시 받는 간격
-// (loadSource 의 catch)과 같게 둔다 — 슬랙 알림이 "20분 뒤에도 안 되면"을 기준으로 센다.
+// 덜 받아 직전 목록을 붙든 것(held)은 이만큼 쉬었다 다시 받는다(loadSource 가 잡아 둔 간격과
+// 같다). 받다가 실패한 것은 이보다 빨리 다시 받는다 — FETCH_RETRY_STEPS_MS(2분·5분·20분).
+// 예전에는 실패도 20분을 쉬어서, 서점이 순위를 바꾼 그때 한 번 시간 초과가 나면 그 분야가
+// 20분 동안 서점과 달랐다.
 const FOLLOW_RETRY_MS = INCOMPLETE_RETRY_MS;
+// 한 회차에 서점 하나에서 "실패해서 다시 받는" 목록 수의 상한. 서점이 한동안 내려갔다 돌아온
+// 직후에 수십 개를 한꺼번에 두드리지 않는다 — 넘친 것은 다음 회차가 받는다.
+const FOLLOW_RETRY_ROUND_LIMIT = 8;
 // 한국 시간 10:00~10:25 에는 분야 목록을 무더기로 받지 않는다(scripts/collector.js 의
 // ALL_SCOPE_HOURS 설명 — admin 배치가 같은 IP 로 같은 서점을 긁는 시간이다). 기준
 // 목록 확인은 요청 몇 건이라 그대로 한다.
@@ -5038,7 +5323,7 @@ async function followStores(options = {}) {
   const startedAt = Date.now();
   const report = {
     flips: [],
-    reloaded: { new: 0, behind: 0, settle: 0, confirm: 0, rotate: 0 },
+    reloaded: { new: 0, behind: 0, settle: 0, confirm: 0, retry: 0, rotate: 0 },
     changed: 0,
     visible: false,
     failed: 0,
@@ -5051,7 +5336,15 @@ async function followStores(options = {}) {
     return report;
   }
 
-  const ids = [...new Set(groups.flatMap((group) => [group.sentinel, ...group.members]))];
+  // 받다가 실패한 목록도 같이 읽는다(아래 4). 묶음에 들지 않은 목록일 수 있다.
+  const failedIds = [...fetchFailedAt.keys()].filter((id) => {
+    const definition = sourceById.get(id);
+
+    return Boolean(definition) && ownsStore(definition.storeId);
+  });
+  const ids = [
+    ...new Set([...groups.flatMap((group) => [group.sentinel, ...group.members]), ...failedIds])
+  ];
   const meta = await readFollowMeta(ids);
   const blocked = new Set(options.blocked || []);
   const scoped = Boolean(collectScope.getStore());
@@ -5076,12 +5369,15 @@ async function followStores(options = {}) {
       // 붙든 것(held)은 loadSource 가 제 간격으로 다시 받게 해 두었다. 실패는 여기서 쉰다.
       const held = payload.cacheState === "held";
 
+      // 실패는 처음에는 2분, 거듭되면 20분까지 벌려 쉰다(FETCH_RETRY_STEPS_MS).
+      const wait = held ? FOLLOW_RETRY_MS : fetchRetryWaitMs(id);
+
       if (!held) {
         report.failed += 1;
-        followRetryAt.set(id, Date.now() + FOLLOW_RETRY_MS);
+        followRetryAt.set(id, Date.now() + wait);
       }
 
-      meta.set(id, { ...(before || followMetaOf({})), waitUntil: Date.now() + FOLLOW_RETRY_MS });
+      meta.set(id, { ...(before || followMetaOf({})), waitUntil: Date.now() + wait });
       return { id, ok: false, held, changed: false };
     }
 
@@ -5162,7 +5458,7 @@ async function followStores(options = {}) {
   const quiet = inFollowQuietWindow(now);
   const due = [];
   const taken = new Set();
-  const order = { new: 0, behind: 1, settle: 2, confirm: 3, rotate: 4 };
+  const order = { new: 0, behind: 1, settle: 2, confirm: 3, retry: 4, rotate: 5 };
 
   for (const group of groups) {
     if (blocked.has(group.storeId)) {
@@ -5197,7 +5493,39 @@ async function followStores(options = {}) {
     { realtimeOnly: quiet }
   ).forEach((id) => {
     due.push({ id, why: "rotate", storeId: sourceById.get(id).storeId });
+    taken.add(id);
   });
+
+  // 4) 받다가 실패한 목록. 어느 길에서 실패했든(전수 수집 포함) 잠깐 쉬었다 다시 받는다.
+  //    위에서 이미 받기로 한 목록은 그 이유로 받는다 — 성공하면 실패 기록도 지워진다.
+  const retrying = new Map();
+
+  for (const id of failedIds) {
+    const failure = fetchFailedAt.get(id);
+    const definition = sourceById.get(id);
+    const known = meta.get(id);
+
+    if (
+      !failure ||
+      taken.has(id) ||
+      blocked.has(definition.storeId) ||
+      now < failure.last + fetchRetryWaitMs(id) ||
+      (known && known.waitUntil > now)
+    ) {
+      continue;
+    }
+
+    const used = retrying.get(definition.storeId) || 0;
+
+    if ((quiet && !definition.realtime) || used >= FOLLOW_RETRY_ROUND_LIMIT) {
+      report.deferred += 1;
+      continue;
+    }
+
+    retrying.set(definition.storeId, used + 1);
+    due.push({ id, why: "retry", storeId: definition.storeId });
+    taken.add(id);
+  }
 
   due.sort((a, b) => order[a.why] - order[b.why]);
 
@@ -5513,6 +5841,10 @@ async function runCollection(options = {}) {
     const before = await readFollowMeta(followFixedIds()).catch(() => null);
 
     await Promise.allSettled([refreshRealtimeSources(), refreshStandardSources()]);
+    // 이 안에서 실패한 목록은 여기서 한 번 더 받는다. 견주기 전에 해야 그제야 찾은 변화도 센다.
+    await retrySweepFailures(startedAt).catch((error) => {
+      console.error("[collect] 실패한 목록을 다시 받지 못했습니다:", error);
+    });
 
     const after = before ? await readFollowMeta(followFixedIds()).catch(() => null) : null;
 
@@ -5607,12 +5939,16 @@ async function runRowCollection(options = {}) {
       refreshStandardSources(),
       ownsStore(CATALOG_STORE_ID) ? loadPublisherCatalog({ force: true }) : null
     ]);
+    // 이 안에서 실패한 목록은 여기서 한 번 더 받는다(같은 요청 안이라 Vercel 에서도 된다).
+    await retrySweepFailures(startedAt).catch((error) => {
+      console.error("[collect-rows] 실패한 목록을 다시 받지 못했습니다:", error);
+    });
 
     const after = before ? await readFollowMeta(followFixedIds()).catch(() => null) : null;
     // 견줄 값을 읽지 못했으면 null 이다. "놓친 것이 없었다"([])와 다르다.
     const late = before && after ? followLateChanges(before, after, startedAt) : null;
 
-    return { ok: true, scope, late, elapsedMs: Date.now() - startedAt };
+    return { ok: true, scope, late, rest: restingHosts(), elapsedMs: Date.now() - startedAt };
   }
 
   const result = await collectRealtimeOnce({ force: options.force === true });
@@ -5635,6 +5971,8 @@ async function runRowCollection(options = {}) {
     changed: result.changed || Boolean(follow && follow.changed),
     probe,
     follow: follow || undefined,
+    // 서점이 막아서 쉬고 있으면 부른 쪽(수집기)이 그동안 다시 부르지 않는다.
+    rest: restingHosts(),
     elapsedMs: Date.now() - startedAt
   };
 }
@@ -6069,6 +6407,8 @@ module.exports.runCollection = runCollection;
 module.exports.describeCollectRole = describeCollectRole;
 module.exports.isDryRun = isDryRun;
 module.exports.takeRoundStats = takeRoundStats;
+module.exports.rememberFailedSources = rememberFailedSources;
+module.exports.restingHosts = restingHosts;
 // 수집기의 슬랙 알림이 "열려 있는 오류"를 한 행에 적어 두는 데 쓴다(scripts/notifier.js).
 module.exports.readCollectHeartbeat = readCollectHeartbeat;
 module.exports.readPersistedSource = readPersistedSource;
