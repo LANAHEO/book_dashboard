@@ -8,9 +8,12 @@
 //   3) 수집기가 한동안 멈췄다가 다시 떴을 때, 얼마나 비었는지.
 //
 // "오류"로 치는 것과 그 기준(전부 아래 상수):
-//   - 목록을 못 받음   한 회차에 한 서점에서 3개 이상, 또는 같은 목록이 연달아 2번.
-//                       한두 목록이 한 번 시간 초과 나는 것은 흔하고 다음 회차가 다시
-//                       받으므로 알리지 않는다(collector.js "목록 하나가 실패한 것으로는…").
+//   - 목록을 못 받음   같은 목록이 연달아 2번, 또는 한 회차에 한 서점에서 10개 이상
+//                       (서점이 막았거나 내려간 것).
+//                       목록 몇 개가 한 번 시간 초과 나는 것은 흔하고, 실패한 목록은 20분쯤
+//                       뒤에 저절로 다시 받으므로(server.js loadSource 의 catch) 그때도 안
+//                       되면 알린다. 처음에는 3개부터 바로 알렸는데, 2026-12-03 에 전수 수집
+//                       84개 중 4개가 시간 초과 난 것만으로 알림이 갔다 — 화면의 순위는 멀쩡했다.
 //   - 저장 실패        한 건이라도 바로.
 //   - 회차 실패        연달아 2번(10분).
 //   - 알라딘 요청 실패 연달아 2번. Actions 수집기는 알라딘을 Vercel 에 부탁한다.
@@ -46,7 +49,7 @@ const GAP_LIMIT_MS = 20 * MINUTE;
 const REPORT_WINDOW_MS = 3 * HOUR;
 const FORGET_MS = 24 * HOUR;
 const LAG_OVER_MINUTES = 120;
-const STORE_BURST = 3;
+const STORE_BURST = 10;
 const REPEAT = 2;
 const SITE_TIMEOUT_MS = 15 * 1000;
 const DASHBOARD_TIMEOUT_MS = 30 * 1000;
@@ -426,7 +429,7 @@ function createNotifier(deps) {
       active.set(`store:${storeId}`, {
         name: `${storeLabel(storeId)} 목록 수집 실패`,
         detail: `${group.length}개 목록을 못 받고 있습니다 — ${escapeSlack(names)}${more} · 오류: ${escapeSlack(group[0].error || "문구 없음")}`,
-        hint: "화면에는 직전 순위가 “이전 값” 표시와 함께 남아 있습니다."
+        hint: "화면에는 직전에 받은 순위가 그대로 남아 있습니다. 20분쯤 뒤부터 저절로 다시 받아 봅니다."
       });
     }
 
