@@ -39,6 +39,25 @@ name: 순위 수집
 # 그때는 이 순환을 접고 외부 크론 서비스로 옮겨야 한다.
 
 on:
+  # 수집기 코드를 main 에 올리면 그 자리에서 다시 켜고 전부 새로 받는다.
+  #
+  # 순환은 떠 있는 동안 처음 받은 코드로 돈다. 그래서 고친 코드를 올려도 길게는 330분 뒤
+  # 다음 순환이 뜰 때까지 옛 코드가 돌았고, 옛 코드가 저장해 둔 틀린 목록은 다음 전수
+  # 수집(6시간 간격)까지 화면에 남았다. 그 사이를 메우려면 누군가 Actions 화면에서
+  # "Run workflow"를 눌러야 했다. 2026-12-03 에 예스24 목록을 고치고도 '인물 일간'이
+  # 69권(45권 + 전날 순위 24권)인 채로 반나절 남은 것이 이 때문이다.
+  #
+  # 문서나 화면(public/)만 고친 푸시에는 켜지 않는다 — 수집기가 읽는 파일만 적는다.
+  # 새 실행이 뜨면 아래 concurrency 가 돌고 있던 순환을 끊으므로 수집기는 늘 하나다.
+  push:
+    branches: [main]
+    paths:
+      - server.js
+      - scripts/collector.js
+      - scripts/notifier.js
+      - scripts/slack.js
+      - scripts/check-ranks.js
+      - .github/workflows/collect.yml
   schedule:
     # 점화용. 자주 적어 두면 GitHub이 그중 몇 번은 띄워 준다.
     - cron: "*/15 * * * *"
@@ -102,7 +121,9 @@ jobs:
           SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
           # 하루 요약을 보낼 한국 시각. "09:10" 또는 "09:10,18:00". 비우면 09:10.
           SLACK_REPORT_AT: ${{ vars.SLACK_REPORT_AT }}
-          FIRST_SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || (github.event.schedule == '20 */6 * * *' && 'all' || 'realtime') }}
+          # 코드가 바뀌어 다시 켜질 때(push)는 전부 새로 받는다. 옛 코드가 저장한 목록을
+          # 새 코드로 한 번 갈아 끼워야 고친 것이 화면에 바로 나온다.
+          FIRST_SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || ((github.event_name == 'push' || github.event.schedule == '20 */6 * * *') && 'all' || 'realtime') }}
           RUN_MINUTES: ${{ inputs.minutes }}
         run: |
           # GitHub 은 이 블록을 `bash -e` 로 돌린다. -e 가 켜져 있으면 0 이 아닌 값을

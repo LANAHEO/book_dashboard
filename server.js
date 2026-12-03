@@ -222,7 +222,7 @@ const YES24_PAGE_SIZE = 24;
 const YES24_PAGES_FOR_100 = 5;
 const ALADIN_PAGES_FOR_100 = 2;
 
-// 서점이 목록을 끝까지 내주지 않았을 때(joinYes24Pages, shouldHoldIncomplete) 직전에
+// 서점이 목록을 끝까지 내주지 않았을 때(joinYes24Pages, findHoldReason) 직전에
 // 온전히 받은 목록을 붙들고 있는 시간과, 그동안 다시 받아 보는 간격.
 //
 // 간격: 붙든 목록은 스냅샷을 다시 만들 때마다 새로 받으려 든다. 예스24 일간은 목록이
@@ -232,6 +232,9 @@ const ALADIN_PAGES_FOR_100 = 2;
 // 없다. 전수 수집 두 번(12시간)이 지나도 그대로면 받은 대로 싣는다.
 const INCOMPLETE_RETRY_MS = 20 * 60 * 1000;
 const INCOMPLETE_HOLD_LIMIT_MS = 12 * 60 * 60 * 1000;
+// 끊긴 흔적이 없어도 "절반 아래로 줄었다"만으로 붙드는 조건(findHoldReason)을 적용할
+// 최소 권수. 열 권 남짓한 작은 분야 목록은 하루 사이에 정말로 절반이 되기도 한다.
+const SHRINK_MIN_ITEMS = 20;
 const PERIOD_LABELS = {
   realtime: "실시간",
   daily: "일간",
@@ -2280,7 +2283,7 @@ async function fetchYes24List(url, options = {}) {
     items,
     sourceStamp,
     // 1쪽만 온 것(cut)은 그 자체로는 경고가 아니다 — 원래 24권뿐인 목록일 수 있다.
-    // 직전보다 줄었는지는 loadSource 가 견줘 보고 정한다(shouldHoldIncomplete).
+    // 직전보다 줄었는지는 loadSource 가 견줘 보고 정한다(findHoldReason).
     warning:
       describeRankGap(items, perPage) ||
       (joined.incomplete && joined.incomplete.kind === "hole" ? joined.incomplete.message : ""),
@@ -2311,7 +2314,8 @@ async function fetchYes24List(url, options = {}) {
 //
 // 2)는 정확히 24권인 목록과 생김새가 같다(1쪽이 꽉 차고 2쪽부터 이어지지 않는다).
 // 그래서 여기서는 그 사실만 적어 두고(cut), 직전보다 줄었을 때만 loadSource 가 직전
-// 목록을 붙든다. 48·72·96권에서 끝나는 것은 붙들지 않는다 — 그런 목록은 흔하다.
+// 목록을 붙든다. 48·72·96권에서 끝나는 것은 끊긴 것으로 보지 않는다 — 그런 목록은 흔하다.
+// (끊긴 흔적 없이 직전의 절반 이하로 준 경우는 findHoldReason 이 따로 본다.)
 //
 //   cut   1쪽은 꽉 찼는데 2쪽부터 이어지지 않았다.
 //   hole  가운데 쪽이 이어지지 않았는데 그 뒤 쪽은 이어졌다(한 쪽만 못 받았다).
@@ -2358,7 +2362,23 @@ function joinYes24Pages(parsedPages) {
   return { items, incomplete };
 }
 
-// 방금 받은 목록이 끊긴 것으로 보이고 직전보다 줄었으면, 직전 목록을 붙들고 있는다.
+// 방금 받은 목록을 싣지 않고 직전 목록을 붙들어야 하면 그 이유를 글로 돌려준다.
+// 붙들 일이 없으면 null.
+//
+// 붙드는 경우는 둘이다. 둘 다 "직전보다 줄었다"가 먼저다.
+//
+// 1) 받은 쪽에서 끊긴 흔적이 보였다(result.incomplete — joinYes24Pages 의 cut·hole).
+//    한 권이라도 줄었으면 붙든다.
+//
+// 2) 끊긴 흔적은 없는데 고정 목록(일간·주간·월간…)이 직전의 절반 이하로 줄었다.
+//    서점이 "항목이 적은 성공"을 내주는 길은 1) 말고도 있다. 알라딘은 한 쪽을 빈 200 으로
+//    내준 적이 있는데, 첫 쪽이 빈 것은 assertFirstPageParsed 가 막아도 둘째 쪽이 비면
+//    1~50위만 남은 목록이 멀쩡한 성공으로 들어온다. 우리가 아직 모르는 꼴도 있을 것이다.
+//    그때마다 책이 "100위 밖"으로 사라졌다가 NEW 를 달고 돌아오는 것을 막는다.
+//    2026-12-03 에 세어 보니 고정 목록 175개 중 173개가 100권이고 나머지는 45권·47권
+//    이었다 — 100권짜리가 하루 만에 50권이 되는 일은 서점 쪽 사정으로는 없다.
+//    실시간 목록은 넣지 않는다. 한 시간 안에 다시 받으므로 틀려도 금방 고쳐지고,
+//    붙들었다가 "실시간"이 몇 시간 묵는 쪽이 더 나쁘다.
 //
 // 붙들지 않는 경우:
 // - 직전 값이 없다. 견줄 것이 없으니 받은 만큼이라도 싣는다.
@@ -2367,20 +2387,38 @@ function joinYes24Pages(parsedPages) {
 //   분야가 정말로 24권이 된 날이 여기에 해당한다.
 //   (붙드는 동안 checkedAt 을 건드리지 않으므로 이 값이 "마지막으로 온전히 받은 시각"이다.
 //   프로세스가 새로 떠도 저장된 행에서 그대로 읽힌다.)
-function shouldHoldIncomplete(result, previous, nowMs) {
-  const incomplete = result && result.incomplete;
-
-  if (!incomplete || !previous || !Array.isArray(previous.items)) {
-    return false;
+//
+// 이유 글에는 목록마다 다른 숫자를 넣지 않는다. 수집기 로그와 슬랙 알림이 이 글로
+// 목록을 묶는다(scripts/collector.js "보류").
+function findHoldReason(definition, result, previous, nowMs) {
+  if (!result || !previous || !Array.isArray(previous.items)) {
+    return null;
   }
 
-  if (previous.items.length <= (result.items || []).length) {
-    return false;
+  const before = previous.items.length;
+  const after = (result.items || []).length;
+
+  if (before <= after) {
+    return null;
   }
 
   const lastComplete = Date.parse(previous.checkedAt || "");
 
-  return Number.isFinite(lastComplete) && nowMs - lastComplete <= INCOMPLETE_HOLD_LIMIT_MS;
+  if (!Number.isFinite(lastComplete) || nowMs - lastComplete > INCOMPLETE_HOLD_LIMIT_MS) {
+    return null;
+  }
+
+  if (result.incomplete) {
+    return result.incomplete.message;
+  }
+
+  const fixedList = Boolean(definition) && definition.realtime !== true && definition.derived !== true;
+
+  if (fixedList && before >= SHRINK_MIN_ITEMS && after * 2 <= before) {
+    return "받은 목록이 직전의 절반 이하로 줄었습니다.";
+  }
+
+  return null;
 }
 
 // 예스24는 순위 기준을 페이지에 직접 적는다. 실시간은 "2026.08.12 11:00 기준",
@@ -3378,18 +3416,25 @@ async function loadSource(id, options = {}) {
     // 다음 전수 수집까지 "100위 밖"이 되므로, 직전에 온전히 받은 목록을 그대로 둔다.
     // 실패가 아니라 "서점이 아직 덜 올렸다"이다 — 저장된 행은 건드리지 않고(그래야
     // 마지막으로 온전히 받은 시각이 남는다), 잠시 뒤에 다시 받는다.
-    if (shouldHoldIncomplete(result, previous, now)) {
+    //
+    // 화면에 붙는 글에는 서점이 무엇을 내줬는지 적지 않는다. 보는 사람에게 필요한 것은
+    // "지금 보이는 순위가 직전 것이고 곧 저절로 바뀐다"뿐이다. 자세한 이유는 수집기
+    // 로그와 슬랙 알림에 남는다(noteFetch 의 held).
+    const holdReason = findHoldReason(definition, result, previous, now);
+
+    if (holdReason) {
       const retryAt = now + INCOMPLETE_RETRY_MS;
       const held = {
         ...previous,
-        warning: `${result.incomplete.message} 온전히 받을 때까지 직전 목록을 보여 줍니다.`,
+        warning:
+          "서점에서 새 순위를 일부만 받아 직전 순위를 보여 줍니다. 온전히 받는 대로 자동으로 바뀝니다.",
         stale: true,
         nextRefreshAt: new Date(retryAt).toISOString()
       };
 
       noteFetch(definition, fetchStartedAt, "held", {
         items: (result.items || []).length,
-        held: result.incomplete.message
+        held: holdReason
       });
       cache.set(id, { payload: held, expiresAt: retryAt });
 

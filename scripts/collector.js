@@ -142,7 +142,7 @@ function logRoundStats(stats) {
     console.log(`    저장  ${text}${dry ? "  (dry-run)" : ""}`);
   }
 
-  // 서점이 목록을 끝까지 내주지 않아 직전 목록을 붙든 경우(server.js shouldHoldIncomplete).
+  // 서점이 목록을 끝까지 내주지 않아 직전 목록을 붙든 경우(server.js findHoldReason).
   // 예스24 일간이 새벽마다 이렇다 — 28개가 한꺼번에 걸리므로 목록마다 한 줄씩 찍지 않고
   // 이유별로 묶는다. 실패가 아니라서 실패 수에도 넣지 않는다.
   const held = stats.fetched.filter((entry) => entry.held);
