@@ -174,10 +174,16 @@ function describeCollectRole() {
 
 // 화면에 "얼마나 자주 가져오는지"로 적히는 값이자, 실제 수집 주기다.
 // GitHub Actions 수집기(scripts/collector.js)와 PC 의 알라딘 수집이 모두 이 값을
-// 읽어 시계의 5분 경계에 맞춰 돈다. 아래 REALTIME_REFRESH_MS 는 캐시가 언제
+// 읽어 시계의 경계에 맞춰 돈다. 아래 REALTIME_REFRESH_MS 는 캐시가 언제
 // 낡는지를 정하는 값일 뿐이다 — 예전에는 배지가 그 값을 수집 주기인 양
 // "실시간 60분"이라고 적었다.
-const COLLECT_INTERVAL_MINUTES = 5;
+//
+// 1분이다(2026-12-03 까지는 5분). 서점은 순위를 바꿔도 알려 주지 않으므로 "바뀐 즉시"는
+// 곧 "얼마나 자주 들여다보느냐"다. 조용한 회차는 서점마다 요청 서너 건(종합 실시간 1,
+// 종합 일간·주간·월간 2~4)이고, 순위가 그대로면 행도 다시 쓰지 않는다(loadSource 의
+// lazyWrite). 이 값을 더 줄이거나 회차에 하는 일을 늘릴 때는 서점 한 곳에 1분에 몇 건이
+// 가는지부터 센다 — EKS 수집기는 admin 배치와 같은 IP 로 나간다(scripts/collector.js).
+const COLLECT_INTERVAL_MINUTES = 1;
 
 // 서점 실시간은 약 1시간, 일·주간은 더 느리게 바뀌므로 캐시 수명을 맞춤.
 // 수집 트리거는 이 값과 무관하게 loadSource(force) 로 강제 갱신한다.
@@ -396,7 +402,10 @@ const KYOBO_CATEGORIES = [
 ];
 const KYOBO_CATEGORY_NOTE =
   "교보문고는 분야별 실시간 순위를 제공하지 않습니다. 전체 실시간 TOP 100에 든 책을 분야로 나눈 목록이며, 순위는 종합 순위 기준입니다.";
-const KYOBO_REALTIME_SNAPSHOT_TTL_MS = 60 * 1000;
+// 교보 실시간 API 응답 하나를 종합 목록과 분야 목록 서른 개가 나눠 쓰려고 잠깐 들고 있는다.
+// 수집 주기(1분)보다 짧아야 한다 — 60초로 두면 다음 회차가 지난 회차의 응답을 그대로 받아,
+// 서점이 바꾼 것을 한 회차 건너 알아챈다.
+const KYOBO_REALTIME_SNAPSHOT_TTL_MS = 20 * 1000;
 
 // 예스24 국내도서 분야 27개. categoryNumber는 베스트셀러 페이지의
 // Product/Category/Display/001001XXX 링크에서 읽었고, 이름도 그 표기 그대로다
@@ -3248,7 +3257,7 @@ function buildFocusBooks(sections, catalog = []) {
 // 행을 그 행의 유효기간(일간·주간 6시간, 실시간 60분)까지 메모리에 뒀다. 수집기가 그사이
 // 행을 새로 써도, 살아 있는 화면 서버(Vercel 인스턴스)는 옛 목록을 그대로 내줬다 —
 // 수집은 맞는데 분야 화면만 서점과 다른 경우가 이렇게 생긴다.
-const CLIENT_LIST_CACHE_MS = 30 * 1000;
+const CLIENT_LIST_CACHE_MS = 15 * 1000;
 const clientLists = new Map();
 
 async function loadListForClient(id) {
@@ -3517,6 +3526,29 @@ async function refreshForeignSources() {
   return { changed: changedIds.length > 0, visible, changedIds };
 }
 
+// 순위가 그대로인 목록을 다시 쓰지 않고 넘어가는 시간(loadSource 의 lazyWrite). 이보다
+// 오래 안 썼으면 그대로여도 쓴다 — 저장된 행의 "마지막으로 확인한 시각"이 5분 넘게
+// 묵지 않게 하려는 것이다(화면과 순위 대조 검사가 그 시각으로 수집이 도는지 본다).
+const UNCHANGED_WRITE_MS = 4.5 * 60 * 1000;
+// 이 프로세스가 그 행을 마지막으로 쓴 때. 메모리의 checkedAt 은 쓰지 않고 넘어간 회차에도
+// 움직이므로 따로 적어 둔다.
+const persistedAt = new Map();
+
+// 저장된 값과 견줘 "확인한 시각" 말고는 달라진 것이 없는가.
+function sameStoredValue(previous, payload) {
+  return (
+    Boolean(previous) &&
+    !previous.stale &&
+    !previous.error &&
+    previous.updatedAt === payload.updatedAt &&
+    (previous.sourceStamp || "") === (payload.sourceStamp || "") &&
+    (previous.warning || "") === (payload.warning || "") &&
+    (previous.focusKey || "") === (payload.focusKey || "") &&
+    (previous.probeKey || "") === (payload.probeKey || "") &&
+    (previous.items || []).length === (payload.items || []).length
+  );
+}
+
 async function loadSource(id, options = {}) {
   const definition = sourceById.get(id);
 
@@ -3609,7 +3641,27 @@ async function loadSource(id, options = {}) {
       payload,
       expiresAt: now + definition.ttlMs
     });
+
+    // 순위가 그대로면 달라진 것은 "방금 확인했다"는 시각뿐이다. 1분마다 들여다보는 목록
+    // (종합 실시간, 교보 종합 일간·주간·월간)을 그때마다 다시 쓰면 50KB 안팎의 행을 하루
+    // 만 번 넘게 쓴다. 그래서 그런 목록은(lazyWrite) 그대로일 때 몇 분에 한 번만 쓴다.
+    // 순위·기준 날짜·경고가 하나라도 달라졌으면 바로 쓴다.
+    const lastWrite =
+      persistedAt.get(id) || (persisted ? Date.parse(persisted.payload.checkedAt || "") || 0 : 0);
+
+    if (
+      options.lazyWrite &&
+      now - lastWrite < UNCHANGED_WRITE_MS &&
+      sameStoredValue(previous, payload)
+    ) {
+      return {
+        ...payload,
+        cacheState: force ? "refreshed" : "miss"
+      };
+    }
+
     await writePersistedSource(id, payload, now + definition.ttlMs);
+    persistedAt.set(id, now);
     return {
       ...payload,
       cacheState: force ? "refreshed" : "miss"
@@ -4162,8 +4214,11 @@ function getForcedSourceIds(refreshParam) {
 // 응답을 그대로 내줘도 된다는 뜻이다. 혼자 볼 때는 티가 안 났지만 여러 사람이 볼 때는
 // 누군가가 10분 묵은 순위를 본다. 실제로 측정에서 Age 250초(4분 지난 답)가 나왔다.
 // 수집은 5분 주기이므로 CDN이 들고 있어도 될 시간은 그보다 훨씬 짧아야 한다.
+//
+// 수집이 1분 주기가 된 뒤로는(2026-12-03) 15초 + 되살림 15초다. 서점이 바꾼 것을 1분 안에
+// 받아 놓고 CDN 이 1분 묵은 답을 내주면 받은 보람이 없다.
 const SNAPSHOT_CACHE_CONTROL =
-  "public, max-age=0, s-maxage=30, stale-while-revalidate=30";
+  "public, max-age=0, s-maxage=15, stale-while-revalidate=15";
 
 // 갱신을 요청한 응답은 절대 캐시하지 않는다.
 //
@@ -4180,7 +4235,7 @@ const NO_CACHE_CONTROL = "no-store";
 // CDN 이 MISS 를 내고 함수까지 다녀오느라 1초쯤 걸리는 것은 감수한다. 서점과 같은 값을
 // 보여 주는 것이 먼저다.
 const LIST_CACHE_CONTROL =
-  "public, max-age=0, s-maxage=60, stale-while-revalidate=60";
+  "public, max-age=0, s-maxage=20, stale-while-revalidate=20";
 
 // HTML 은 스냅샷과 같은 정책을 쓰면 안 된다. 이 문서 안에는 첫 화면용 데이터가
 // 통째로 박혀 있어서, CDN 이 들고 있는 시간이 곧 "첫 화면이 옛날 값으로 그려지는
@@ -4191,7 +4246,7 @@ const LIST_CACHE_CONTROL =
 // 30초 + 되살림 60초면 아무리 밀려도 1분 반이다. 함수 콜드 스타트(2.6초)를
 // 피하려던 원래 목적은 그대로 지킨다.
 const PAGE_CACHE_CONTROL =
-  "public, max-age=0, s-maxage=30, stale-while-revalidate=60";
+  "public, max-age=0, s-maxage=20, stale-while-revalidate=20";
 
 function jsonResponse(response, statusCode, payload, cacheControl = "no-store") {
   response.writeHead(statusCode, {
@@ -4414,7 +4469,7 @@ function collectRealtimeOnce(options = {}) {
   }
 
   const run = (async () => {
-    const probe = await probeRealtimeSources();
+    const probe = await probeRealtimeSources({ force: options.force === true });
     const changedStores = new Set(
       probe.results.filter((entry) => entry.changed && entry.storeId).map((e) => e.storeId)
     );
@@ -4442,18 +4497,47 @@ function collectRealtimeOnce(options = {}) {
   });
 }
 
-async function probeRealtimeSources() {
+// 종합 실시간은 한 시간에 한 번 바뀐다(교보 매시 :02, 알라딘 :12, 예스24 :51 무렵 —
+// 2026-12-03 관찰). 회차가 1분이 된 뒤로 이 목록을 1분마다 통째로 받으면 예스24 는 하루
+// 수천 쪽이 된다. 그래서 방금 바뀐 목록은 쉬엄쉬엄 본다: 바뀐 지 50분이 안 됐으면 5분에 한 번,
+// 다음 것이 올라올 때가 되면(50분 뒤부터) 회차마다. 서점이 한 시간 안에 한 번 더 바꾸더라도
+// 5분 안에는 알아챈다 — 5분 회차이던 때와 같다.
+const REALTIME_PROBE_EAGER_AFTER_MS = 50 * 60 * 1000;
+const REALTIME_PROBE_SLOW_MS = 4.5 * 60 * 1000;
+
+function realtimeProbeCanRest(id, now) {
+  const known = (cache.get(id) || {}).payload;
+
+  if (!known || known.stale || known.error) {
+    return null;
+  }
+
+  const changedAgo = now - (Date.parse(known.updatedAt || "") || 0);
+  const checkedAgo = now - (Date.parse(known.checkedAt || "") || 0);
+
+  return changedAgo < REALTIME_PROBE_EAGER_AFTER_MS && checkedAgo < REALTIME_PROBE_SLOW_MS
+    ? known
+    : null;
+}
+
+async function probeRealtimeSources(options = {}) {
   const probeIds = REALTIME_PROBE_IDS.filter((id) =>
     ownsStore((sourceById.get(id) || {}).storeId)
   );
   const results = await Promise.all(
     probeIds.map(async (id) => {
+      const storeId = (sourceById.get(id) || {}).storeId || "";
+      const resting = options.force ? null : realtimeProbeCanRest(id, Date.now());
+
+      if (resting) {
+        return { id, storeId, changed: false, stamp: resting.sourceStamp || "", ok: true, rested: true };
+      }
+
       const before = await lastKnownFingerprint(id);
 
-      const storeId = (sourceById.get(id) || {}).storeId || "";
-
       try {
-        const fresh = await loadSource(id, { force: true });
+        // 회차마다(1분) 받는 목록이다. 순위가 그대로면 행을 다시 쓰지 않는다.
+        const fresh = await loadSource(id, { force: true, lazyWrite: true });
         const after = rankingFingerprint(fresh);
 
         return {
@@ -4501,7 +4585,7 @@ async function refreshStandardSources() {
 // 늦게 본 것이다 — 같은 날 낮에 서점에서 목록 261개를 직접 받아 견주니 259개가 같았고,
 // 다른 하나는 종합 실시간과 따로 움직인 알라딘 분야 실시간이었다.
 //
-// 그래서 회차(5분)마다
+// 그래서 회차(1분 — 2026-12-03 오후까지는 5분)마다
 //   1) 묶음의 기준 목록(종합 일간·주간…)이 바뀌었는지 보고(교보는 API 한 번, 예스24·
 //      알라딘은 첫 쪽 한 장), 바뀌었으면 기준 목록을 온전히 다시 받는다.
 //   2) 기준 목록이 바뀐 묶음의 분야 목록 가운데 아직 따라오지 않은 것을 다시 받는다
@@ -4518,16 +4602,23 @@ async function refreshStandardSources() {
 // 기준 목록이 바뀐 뒤 이 시간 동안만 분야 목록을 쫓는다. 그 뒤는 돌아가며 보기와 전수
 // 수집이 맡는다 — 서점이 그 분야만 며칠째 안 올리는 것일 수도 있다.
 const FOLLOW_CHASE_LIMIT_MS = 3.5 * HOUR_MS;
-// 기준 날짜가 뒤처진 목록은 처음 30분은 회차마다, 그 뒤로는 15분마다 다시 받는다.
+// 기준 날짜가 뒤처진 목록은 처음 30분은 2분마다, 그 뒤로는 15분마다 다시 받는다.
+// (회차가 5분이던 때는 "회차마다"였다. 1분 회차에 그대로 두면 서점이 아직 안 올린 분야
+// 목록 수십 개를 1분마다 두드린다.)
 const FOLLOW_CHASE_EAGER_MS = 30 * 60 * 1000;
+const FOLLOW_CHASE_EAGER_GAP_MS = 2 * 60 * 1000;
 const FOLLOW_CHASE_SLOW_MS = 15 * 60 * 1000;
 // 기준 날짜가 없는 목록은 "다시 받았는데 그대로"가 아직 안 올라온 것인지 정말 그대로인지
 // 가릴 수 없다. 기준 목록이 바뀐 뒤 이만큼 지날 때마다 한 번씩 더 받아 본다 — 바뀐 것이
 // 보이면 그 목록은 거기서 끝이라, 늦게 올라오는 분야만 끝까지 쫓게 된다. 실시간은 한 시간
 // 안에 기준 목록이 또 바뀌어 처음부터 다시 받으므로 짧게 둔다.
+//
+// 처음 두 번(2분·5분)은 "종합이 바뀌고 몇 분 뒤에 분야가 따라 바뀌는" 경우를 바로 잡으려는
+// 것이다 — 알라딘 분야 실시간은 종합과 같이 바뀌거나 길어야 2분 30초 뒤에 바뀐다
+// (2026-12-03 55분 관찰). 10분부터 보던 때는 그 분야가 10분 동안 서점과 달랐다.
 const FOLLOW_SETTLE_CHECKS_MS = {
-  realtime: [10, 30].map((minutes) => minutes * 60 * 1000),
-  fixed: [10, 30, 60, 120, 180].map((minutes) => minutes * 60 * 1000)
+  realtime: [2, 5, 10, 30].map((minutes) => minutes * 60 * 1000),
+  fixed: [2, 5, 10, 30, 60, 120, 180].map((minutes) => minutes * 60 * 1000)
 };
 // 돌아가며 다시 보는 간격. 상상스퀘어 책이 올라 있는 목록(그 순위가 첫 화면 카드에 그대로
 // 나간다)만 돌아가며 본다. 기준 목록과 따로 움직이는 변화가 있더라도 이 목록들은 이 간격
@@ -4763,7 +4854,7 @@ function followDueReason(group, sentinel, member, now) {
   const stamped = group.stamped && sentinel.sourceStamp && member.sourceStamp;
 
   if (stamped && member.sourceStamp !== sentinel.sourceStamp) {
-    const gap = age < FOLLOW_CHASE_EAGER_MS ? 0 : FOLLOW_CHASE_SLOW_MS;
+    const gap = age < FOLLOW_CHASE_EAGER_MS ? FOLLOW_CHASE_EAGER_GAP_MS : FOLLOW_CHASE_SLOW_MS;
 
     return now - checked >= gap ? "behind" : "";
   }
@@ -4936,7 +5027,7 @@ async function followStores(options = {}) {
   const blocked = new Set(options.blocked || []);
   const scoped = Boolean(collectScope.getStore());
 
-  const load = async (id) => {
+  const load = async (id, loadOptions = {}) => {
     const before = meta.get(id) || null;
     const previous = scoped ? null : (cache.get(id) || {}).payload || null;
     const definition = sourceById.get(id);
@@ -4949,7 +5040,7 @@ async function followStores(options = {}) {
       cache.delete(id);
     }
 
-    const payload = await loadSource(id, { force: true });
+    const payload = await loadSource(id, { force: true, lazyWrite: loadOptions.lazyWrite === true });
     const ok = !payload.stale && !payload.error;
 
     if (!ok) {
@@ -5010,7 +5101,9 @@ async function followStores(options = {}) {
             yes24WeekCache.clear();
           }
 
-          const result = await load(group.sentinel);
+          // 기준 목록은 회차마다 본다(교보는 통째로 받는 것이 곧 보는 것이다). 순위가
+          // 그대로면 행을 다시 쓰지 않는다.
+          const result = await load(group.sentinel, { lazyWrite: true });
 
           if (!result.ok) {
             // 기준 목록을 못 받았으면 이 서점의 분야 목록도 이번 회차에는 받지 않는다.
@@ -5309,7 +5402,7 @@ function startRowOnlySchedulers() {
 
   setTimeout(() => {
     Promise.allSettled([refreshRealtimeSources(), refreshStandardAndCatalog()]).then(() => {
-      console.log("[scheduler] 첫 수집을 마쳤습니다. 이제 5분마다 확인합니다.");
+      console.log(`[scheduler] 첫 수집을 마쳤습니다. 이제 ${COLLECT_INTERVAL_MINUTES}분마다 확인합니다.`);
       repeatOnTheClock(realtimeTick, COLLECT_INTERVAL_MINUTES * 60 * 1000, 0);
     });
   }, 1000);
