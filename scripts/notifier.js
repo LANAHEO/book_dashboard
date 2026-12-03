@@ -106,6 +106,8 @@ function newState() {
     streak: { round: 0, site: 0, lag: 0, roundSince: 0 },
     roundError: "",
     siteError: "",
+    // Vercel 이 사이트를 멈춘 것을 처음 본 때(지출 한도). 풀리면 0.
+    sitePaused: 0,
     saveFailed: 0,
     lagDetail: [],
     // 순위 대조에서 "우리 값이 묵어서 다르다"고 나온 자리. 책·목록 → { count, line }
@@ -307,6 +309,18 @@ function dueReportSlot(nowMs, reportAt) {
   return best ? best.id : "";
 }
 
+// Vercel 은 멈춘 프로젝트의 운영 주소에 "503 DEPLOYMENT_PAUSED" 를 돌려준다(Vercel 문서의
+// Spend Management·Pausing a project). 프로젝트는 지출 한도에 닿으면 자동으로 멈추게 해
+// 두었으므로(2026-12-03, 추가 요금 $1), 이 답은 곧 "한도에 닿았다"는 뜻이다. 문서는 그 표시가
+// 헤더에 오는지 본문에 오는지 말하지 않아 둘 다 본다. scripts/collector.js 도 이것을 쓴다.
+function isPausedAnswer(status, errorHeader, text) {
+  return (
+    Number(status) === 503 &&
+    (String(errorHeader || "").toUpperCase() === "DEPLOYMENT_PAUSED" ||
+      String(text || "").includes("DEPLOYMENT_PAUSED"))
+  );
+}
+
 async function defaultFetchJson(url, timeoutMs) {
   try {
     const response = await fetch(url, {
@@ -326,6 +340,8 @@ async function defaultFetchJson(url, timeoutMs) {
       ok: response.ok,
       status: response.status,
       body,
+      // Vercel 이 프로젝트를 멈췄다(지출 한도에 닿으면 자동으로 멈추게 해 두었다).
+      paused: isPausedAnswer(response.status, response.headers.get("x-vercel-error"), text),
       error: response.ok ? "" : `HTTP ${response.status}`
     };
   } catch (error) {
@@ -623,14 +639,37 @@ function createNotifier(deps) {
       active.set("site", {
         name: "대시보드 화면 응답 없음",
         detail: `${baseUrl} — ${escapeSlack(state.siteError || "응답 없음")}`,
-        hint: "사이트가 열리지 않거나, 열려도 저장된 순위를 읽지 못하는 상태입니다."
+        hint:
+          "사이트가 열리지 않거나, 열려도 저장된 순위를 읽지 못하는 상태입니다. " +
+          "버셀 지출 한도에 닿아 자동으로 멈춘 것일 수도 있으니 버셀 → 프로젝트 → Settings → General 의 Pause Project 칸도 확인하세요."
+      });
+    }
+
+    // Vercel 이 사이트를 멈췄다. 추가 요금이 한도에 닿으면 멈추게 해 두었으므로 기다리지 않고
+    // 바로 알린다. 같은 일로 "화면 응답 없음"·"알라딘 수집 실패"까지 따로 가지 않게 그 둘은 뺀다.
+    if (state.sitePaused) {
+      active.delete("site");
+
+      for (const key of [...active.keys()]) {
+        if (key.startsWith("remote:")) {
+          active.delete(key);
+        }
+      }
+
+      active.set("paused", {
+        name: "버셀 지출 한도 도달 — 사이트가 자동으로 멈춤",
+        detail: `${baseUrl} 이 정지 상태입니다(503 DEPLOYMENT_PAUSED). 버셀 추가 요금이 설정해 둔 한도에 닿으면 이렇게 멈춥니다.`,
+        hint:
+          "멈춘 동안 대시보드는 열리지 않고 알라딘 순위는 갱신되지 않습니다(교보·예스24 수집은 계속됩니다). " +
+          "다시 켜려면 버셀 → 프로젝트 → Settings → General → Resume Project. " +
+          "켜기 전에 Settings → Billing 에서 사용량이 왜 늘었는지 먼저 보세요 — 그대로 켜면 요금이 더 나옵니다."
       });
     }
 
     return active;
   }
 
-  const ROUND_KINDS = ["round", "save", "site"];
+  const ROUND_KINDS = ["round", "save", "site", "paused"];
   const ROUND_PREFIXES = ["store:", "remote:", "held:"];
   const ownedByRound = (key) =>
     ROUND_KINDS.includes(key) || ROUND_PREFIXES.some((prefix) => key.startsWith(prefix));
@@ -738,6 +777,13 @@ function createNotifier(deps) {
             // 연달아 실패하기 시작한 때. 모르는 채 이어지던 실패는 이미 오래된 것으로 친다.
             since: current.streak ? current.since || t - STREAK_MIN_MS : t
           };
+
+      // Vercel 이 "멈춘 프로젝트"라고 답했다. 다시 정상으로 답하면 푼다.
+      if (remote.paused) {
+        state.sitePaused = state.sitePaused || t;
+      } else if (remote.ok) {
+        state.sitePaused = 0;
+      }
     }
 
     // 서점이 일간·주간·월간을 새로 올린 것을 알아챈 때(server.js followStores).
@@ -793,6 +839,12 @@ function createNotifier(deps) {
 
     if (!ok) {
       state.siteError = result.error || "순위표 정보가 비어 있음";
+    }
+
+    if (result.paused) {
+      state.sitePaused = state.sitePaused || t;
+    } else if (ok) {
+      state.sitePaused = 0;
     }
   }
 
@@ -1338,6 +1390,7 @@ function buildCollectorNotifier(server) {
 module.exports = {
   createNotifier,
   createCollectorNotifier,
+  isPausedAnswer,
   dueReportSlot,
   parseReportAt,
   STATE_ID
