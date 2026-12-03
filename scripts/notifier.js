@@ -1,0 +1,857 @@
+"use strict";
+
+// 수집기가 본 문제를 슬랙으로 알린다. scripts/collector.js 가 회차마다 부른다.
+//
+// 보내는 것은 세 가지다.
+//   1) 오류가 생긴 순간 한 번, 풀린 순간 한 번(복구). 풀리지 않으면 3시간마다 다시.
+//   2) 하루 한 번 상태 요약(기본 09:10 KST, SLACK_REPORT_AT 으로 바꾼다).
+//   3) 수집기가 한동안 멈췄다가 다시 떴을 때, 얼마나 비었는지.
+//
+// "오류"로 치는 것과 그 기준(전부 아래 상수):
+//   - 목록을 못 받음   한 회차에 한 서점에서 3개 이상, 또는 같은 목록이 연달아 2번.
+//                       한두 목록이 한 번 시간 초과 나는 것은 흔하고 다음 회차가 다시
+//                       받으므로 알리지 않는다(collector.js "목록 하나가 실패한 것으로는…").
+//   - 저장 실패        한 건이라도 바로.
+//   - 회차 실패        연달아 2번(10분).
+//   - 알라딘 요청 실패 연달아 2번. Actions 수집기는 알라딘을 Vercel 에 부탁한다.
+//   - 화면 응답 없음   /api/dashboard/meta 가 연달아 2번 안 열림.
+//   - 순위 불일치      check-ranks.js 가 1 로 끝남(방금 받은 값이 서점과 다름).
+//   - 수집 지연        check-ranks.js 가 본 묵은 목록이 2시간 넘게, 두 검사 연속.
+//   - 장시간 보류      서점이 목록을 끝까지 안 내줘 직전 값을 붙든 지 3시간
+//                       (server.js shouldHoldIncomplete — 새벽 예스24 일간은 매일 두 시간쯤
+//                       이렇고, 그건 정상이라 알리지 않는다).
+//
+// 수집기가 아예 죽어 있으면 여기는 돌지 않는다. 그건 밖에서 보는 감시가 알린다
+// (scripts/watchdog.js, .github/workflows/watchdog.yml).
+//
+// 지켜야 하는 것: 이 파일의 어떤 실패도 수집을 멈추지 않는다. 밖으로 내놓는 함수는
+// 전부 오류를 삼키고 한 줄만 찍는다. 슬랙·화면에 가는 요청에는 전부 시간 제한이 있다.
+//
+// 열려 있는 오류는 Supabase source_snapshots 의 한 행(collect-alerts)에 적어 둔다.
+// 수집기는 5시간 반마다(또는 예약이 뜰 때마다) 새 프로세스로 바뀌는데, 기억이 없으면
+// 그때마다 같은 오류를 새로 알리고, 그 사이에 풀린 오류의 복구는 영영 못 알린다.
+
+const { postSlack, escapeSlack } = require("./slack.js");
+
+const MINUTE = 60 * 1000;
+const HOUR = 60 * MINUTE;
+const KST_OFFSET_MS = 9 * HOUR;
+
+const STATE_ID = "collect-alerts";
+const STATE_TTL_MS = 30 * 24 * HOUR;
+
+const REMIND_MS = 3 * HOUR;
+const HELD_LIMIT_MS = 3 * HOUR;
+const GAP_LIMIT_MS = 20 * MINUTE;
+const REPORT_WINDOW_MS = 3 * HOUR;
+const FORGET_MS = 24 * HOUR;
+const LAG_OVER_MINUTES = 120;
+const STORE_BURST = 3;
+const REPEAT = 2;
+const SITE_TIMEOUT_MS = 15 * 1000;
+const DASHBOARD_TIMEOUT_MS = 30 * 1000;
+
+const STORE_LABEL = { kyobo: "교보", yes24: "예스24", aladin: "알라딘" };
+const storeLabel = (id) => STORE_LABEL[id] || id;
+
+function newState() {
+  return {
+    version: 1,
+    announced: false,
+    // 지금 열려 있는 오류. key → { name, detail, hint, since, notifiedAt }
+    open: {},
+    // 못 받고 있는 목록. id → { storeId, name, error, count, since, seen }
+    failing: {},
+    // 직전 값을 붙들고 있는 목록. id → { storeId, name, reason, since, seen }
+    held: {},
+    // Vercel 에 부탁한 서점. storeId → { streak, line }
+    remote: {},
+    streak: { round: 0, site: 0, lag: 0 },
+    roundError: "",
+    siteError: "",
+    saveFailed: 0,
+    lagDetail: [],
+    rank: null,
+    lastReportSlot: "",
+    // 오류 알림을 보낸 시각들(지난 24시간 것만). 하루 요약에 건수로 적는다.
+    sent: [],
+    // 슬랙이 안 받아 못 보낸 복구 소식. 다음 회차에 다시 보낸다.
+    unsentResolved: []
+  };
+}
+
+function mergeState(loaded) {
+  const base = newState();
+
+  if (!loaded || typeof loaded !== "object") {
+    return base;
+  }
+
+  return {
+    ...base,
+    ...loaded,
+    streak: { ...base.streak, ...(loaded.streak || {}) },
+    open: { ...(loaded.open || {}) },
+    failing: { ...(loaded.failing || {}) },
+    held: { ...(loaded.held || {}) },
+    remote: { ...(loaded.remote || {}) },
+    sent: Array.isArray(loaded.sent) ? loaded.sent : [],
+    unsentResolved: Array.isArray(loaded.unsentResolved) ? loaded.unsentResolved : [],
+    lagDetail: Array.isArray(loaded.lagDetail) ? loaded.lagDetail : []
+  };
+}
+
+// ── 시각을 사람이 읽는 글로 ────────────────────────────────────────────
+
+function kstParts(ms) {
+  const d = new Date(ms + KST_OFFSET_MS);
+
+  return {
+    y: d.getUTCFullYear(),
+    mo: d.getUTCMonth() + 1,
+    d: d.getUTCDate(),
+    h: d.getUTCHours(),
+    mi: d.getUTCMinutes()
+  };
+}
+
+const two = (n) => String(n).padStart(2, "0");
+
+function hm(ms) {
+  const p = kstParts(ms);
+  return `${two(p.h)}:${two(p.mi)}`;
+}
+
+function dateTime(ms) {
+  const p = kstParts(ms);
+  return `${p.mo}/${p.d} ${two(p.h)}:${two(p.mi)}`;
+}
+
+// 같은 날이면 시각만, 날이 다르면 날짜까지.
+function when(ms, nowMs) {
+  const a = kstParts(ms);
+  const b = kstParts(nowMs);
+  return a.y === b.y && a.mo === b.mo && a.d === b.d ? hm(ms) : dateTime(ms);
+}
+
+function span(ms) {
+  const minutes = Math.max(1, Math.round(ms / MINUTE));
+
+  if (minutes < 60) {
+    return `${minutes}분`;
+  }
+
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? `${hours}시간 ${rest}분` : `${hours}시간`;
+}
+
+// "09:10" 또는 "09:10,18:00". 못 읽으면 09:10 하나.
+function parseReportAt(value) {
+  const slots = String(value || "")
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => /^([01]?\d|2[0-3]):[0-5]\d$/.test(part))
+    .map((part) => {
+      const [h, m] = part.split(":").map(Number);
+      return `${two(h)}:${two(m)}`;
+    });
+
+  return slots.length ? [...new Set(slots)].sort() : ["09:10"];
+}
+
+// 지금 보내야 하는 요약 자리. 자리 시각이 지났고 3시간이 안 됐으면 그 자리다 —
+// 수집기가 09:10 에 마침 갈아 끼워지는 중이어도 뜨는 대로 보내고, 오후에 처음 뜬
+// 수집기가 아침 요약을 뒤늦게 보내지는 않는다.
+function dueReportSlot(nowMs, reportAt) {
+  let best = null;
+
+  for (const dayOffset of [0, -1]) {
+    const p = kstParts(nowMs + dayOffset * 24 * HOUR);
+
+    for (const slot of reportAt) {
+      const [h, m] = slot.split(":").map(Number);
+      const at = Date.UTC(p.y, p.mo - 1, p.d, h, m) - KST_OFFSET_MS;
+
+      if (nowMs >= at && nowMs - at < REPORT_WINDOW_MS && (!best || at > best.at)) {
+        best = { at, id: `${p.y}-${two(p.mo)}-${two(p.d)} ${slot}` };
+      }
+    }
+  }
+
+  return best ? best.id : "";
+}
+
+async function defaultFetchJson(url, timeoutMs) {
+  try {
+    const response = await fetch(url, {
+      headers: { accept: "application/json" },
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const text = await response.text();
+    let body = null;
+
+    try {
+      body = JSON.parse(text);
+    } catch (error) {
+      body = null;
+    }
+
+    return {
+      ok: response.ok,
+      status: response.status,
+      body,
+      error: response.ok ? "" : `HTTP ${response.status}`
+    };
+  } catch (error) {
+    const reason =
+      error && error.name === "TimeoutError"
+        ? `${Math.round(timeoutMs / 1000)}초 안에 응답 없음`
+        : (error && error.cause && error.cause.code) || (error && error.message) || "요청 실패";
+
+    return { ok: false, status: 0, body: null, error: reason };
+  }
+}
+
+// ── 알림기 ──────────────────────────────────────────────────────────────
+
+function createNotifier(deps) {
+  const now = deps.now || (() => Date.now());
+  const log = deps.log || ((line) => console.log(line));
+  const fetchJson = deps.fetchJson || defaultFetchJson;
+  const baseUrl = String(deps.baseUrl || "").trim().replace(/\/+$/, "");
+  const runUrl = String(deps.runUrl || "").trim();
+  const reportAt = parseReportAt(deps.reportAt);
+  const intervalMinutes = deps.intervalMinutes || 5;
+
+  let state = newState();
+  let savedJson = "";
+
+  async function safely(what, fn) {
+    try {
+      await fn();
+    } catch (error) {
+      log(`    알림  ${what} 중 오류 — 수집은 그대로 간다: ${error && error.message}`);
+    }
+  }
+
+  async function send(text, what) {
+    const result = await deps.post(text);
+
+    log(
+      result.ok
+        ? `    알림  슬랙으로 보냄 — ${what}`
+        : `    알림  슬랙으로 못 보냄(${what}) — ${result.error || "알 수 없음"}. 다음 회차에 다시 보낸다`
+    );
+
+    return Boolean(result.ok);
+  }
+
+  async function persist() {
+    const t = now();
+    state.sent = state.sent.filter((at) => t - at < FORGET_MS);
+    const json = JSON.stringify(state);
+
+    if (json === savedJson) {
+      return;
+    }
+
+    await deps.saveState(state);
+    savedJson = json;
+  }
+
+  function footer() {
+    const links = [];
+
+    if (baseUrl) {
+      links.push(`<${baseUrl}|대시보드 열기>`);
+    }
+
+    if (runUrl) {
+      links.push(`<${runUrl}|수집 기록 보기>`);
+    }
+
+    return links.length ? `\n${links.join(" · ")}` : "";
+  }
+
+  function forget(map, t) {
+    for (const [id, entry] of Object.entries(map)) {
+      if (t - (entry.seen || entry.since || 0) > FORGET_MS) {
+        delete map[id];
+      }
+    }
+  }
+
+  // 이번에 본 것(active)과 열려 있던 것을 견줘, 새로 생긴 것·오래 가는 것·풀린 것을
+  // 한 글로 묶어 보낸다. owned 는 "이번 확인이 판정할 수 있는 오류인가"다 — 회차가
+  // 끝날 때는 순위 대조 결과를 모르므로 그쪽 오류를 닫으면 안 된다.
+  async function settle(owned, active, t) {
+    const opened = [];
+    const reminded = [];
+    const resolved = state.unsentResolved.splice(0);
+
+    for (const [key, condition] of active) {
+      const current = state.open[key];
+
+      if (!current) {
+        state.open[key] = { ...condition, since: t, notifiedAt: 0 };
+        opened.push(key);
+      } else {
+        Object.assign(current, condition);
+
+        if (!current.notifiedAt) {
+          opened.push(key);
+        } else if (t - current.notifiedAt >= REMIND_MS) {
+          reminded.push(key);
+        }
+      }
+    }
+
+    for (const key of Object.keys(state.open)) {
+      if (!owned(key) || active.has(key)) {
+        continue;
+      }
+
+      const current = state.open[key];
+      delete state.open[key];
+
+      // 알린 적이 없는 오류는 복구도 알리지 않는다.
+      if (current.notifiedAt) {
+        resolved.push({ name: current.name, since: current.since, until: t });
+      }
+    }
+
+    if (!opened.length && !reminded.length && !resolved.length) {
+      return;
+    }
+
+    const lines = [];
+    const title = opened.length
+      ? "🚨 *도서 순위 대시보드 — 오류 발생*"
+      : reminded.length
+        ? "⏳ *도서 순위 대시보드 — 아직 풀리지 않은 오류*"
+        : "✅ *도서 순위 대시보드 — 복구됨*";
+    lines.push(`${title} (${dateTime(t)})`);
+
+    for (const key of opened) {
+      const c = state.open[key];
+      lines.push(`• *${c.name}*`);
+      lines.push(`   ${c.detail}`);
+
+      if (c.hint) {
+        lines.push(`   ${c.hint}`);
+      }
+    }
+
+    for (const key of reminded) {
+      const c = state.open[key];
+      lines.push(`• *${c.name}* — ${when(c.since, t)}부터 ${span(t - c.since)}째`);
+      lines.push(`   ${c.detail}`);
+    }
+
+    if (resolved.length) {
+      if (opened.length || reminded.length) {
+        lines.push("");
+        lines.push("✅ 복구된 것");
+      }
+
+      for (const r of resolved) {
+        lines.push(
+          `• ${r.name} — ${when(r.since, t)}~${when(r.until, t)} (${span(r.until - r.since)})`
+        );
+      }
+
+      if (!opened.length && !reminded.length) {
+        const rest = Object.values(state.open).filter((c) => c.notifiedAt);
+        lines.push(
+          rest.length
+            ? `아직 열려 있는 오류 ${rest.length}건: ${rest.map((c) => c.name).join(", ")}`
+            : "지금 열려 있는 오류는 없습니다."
+        );
+      }
+    }
+
+    const what = [
+      opened.length ? `새 오류 ${opened.length}건` : "",
+      reminded.length ? `다시 알림 ${reminded.length}건` : "",
+      resolved.length ? `복구 ${resolved.length}건` : ""
+    ]
+      .filter(Boolean)
+      .join(" · ");
+
+    if (await send(lines.join("\n") + footer(), what)) {
+      for (const key of [...opened, ...reminded]) {
+        state.open[key].notifiedAt = t;
+      }
+
+      if (opened.length) {
+        state.sent.push(t);
+      }
+    } else {
+      // 새 오류는 notifiedAt 이 0 인 채로 남아 다음 회차에 다시 "새 오류"로 나간다.
+      state.unsentResolved.push(...resolved);
+    }
+  }
+
+  // ── 회차가 끝날 때 보는 것 ────────────────────────────────────────────
+
+  function roundConditions(t) {
+    const active = new Map();
+
+    if (state.streak.round >= REPEAT) {
+      active.set("round", {
+        name: "수집 회차 연속 실패",
+        detail: `${state.streak.round}회 연속 실패 — ${escapeSlack(state.roundError || "원인 문구 없음")}`,
+        hint: "이 동안 화면의 순위가 새로 바뀌지 않습니다."
+      });
+    }
+
+    const failingByStore = new Map();
+
+    for (const entry of Object.values(state.failing)) {
+      const group = failingByStore.get(entry.storeId) || [];
+      group.push(entry);
+      failingByStore.set(entry.storeId, group);
+    }
+
+    for (const [storeId, group] of failingByStore) {
+      if (group.length < STORE_BURST && !group.some((entry) => entry.count >= REPEAT)) {
+        continue;
+      }
+
+      group.sort((a, b) => a.since - b.since || String(a.name).localeCompare(String(b.name)));
+      const names = group.slice(0, 3).map((entry) => entry.name).join(", ");
+      const more = group.length > 3 ? ` 외 ${group.length - 3}개` : "";
+
+      active.set(`store:${storeId}`, {
+        name: `${storeLabel(storeId)} 목록 수집 실패`,
+        detail: `${group.length}개 목록을 못 받고 있습니다 — ${escapeSlack(names)}${more} · 오류: ${escapeSlack(group[0].error || "문구 없음")}`,
+        hint: "화면에는 직전 순위가 “이전 값” 표시와 함께 남아 있습니다."
+      });
+    }
+
+    if (state.saveFailed > 0) {
+      active.set("save", {
+        name: "수집한 값 저장 실패",
+        detail: `이번 회차에 ${state.saveFailed}건을 저장하지 못했습니다(Supabase).`,
+        hint: "저장이 안 되면 화면이 갱신되지 않거나 순위 변동 기록이 빕니다."
+      });
+    }
+
+    for (const [storeId, remote] of Object.entries(state.remote)) {
+      if ((remote.streak || 0) < REPEAT) {
+        continue;
+      }
+
+      active.set(`remote:${storeId}`, {
+        name: `${storeLabel(storeId)} 수집 실패`,
+        detail: `${remote.streak}회 연속 실패 — ${escapeSlack(remote.line || "응답 없음")}`,
+        hint: `${storeLabel(storeId)} 순위가 갱신되지 않고 있습니다.`
+      });
+    }
+
+    const heldByStore = new Map();
+
+    for (const entry of Object.values(state.held)) {
+      if (t - entry.since < HELD_LIMIT_MS) {
+        continue;
+      }
+
+      const group = heldByStore.get(entry.storeId) || [];
+      group.push(entry);
+      heldByStore.set(entry.storeId, group);
+    }
+
+    for (const [storeId, group] of heldByStore) {
+      const oldest = group.reduce((min, entry) => Math.min(min, entry.since), Infinity);
+
+      active.set(`held:${storeId}`, {
+        name: `${storeLabel(storeId)} 목록 장시간 보류`,
+        detail: `${group.length}개 목록이 ${span(t - oldest)}째 직전 순위에 머물러 있습니다 — ${escapeSlack(group[0].reason || "")}`,
+        hint: "서점이 목록을 끝까지 내주지 않는 상태입니다. 화면에는 “이전 값”으로 표시됩니다."
+      });
+    }
+
+    if (state.streak.site >= REPEAT) {
+      active.set("site", {
+        name: "대시보드 화면 응답 없음",
+        detail: `${baseUrl} — ${escapeSlack(state.siteError || "응답 없음")}`,
+        hint: "사이트가 열리지 않거나, 열려도 저장된 순위를 읽지 못하는 상태입니다."
+      });
+    }
+
+    return active;
+  }
+
+  const ROUND_KINDS = ["round", "save", "site"];
+  const ROUND_PREFIXES = ["store:", "remote:", "held:"];
+  const ownedByRound = (key) =>
+    ROUND_KINDS.includes(key) || ROUND_PREFIXES.some((prefix) => key.startsWith(prefix));
+
+  function observeRound(observed, t) {
+    state.streak.round = observed.roundOk ? 0 : state.streak.round + 1;
+
+    if (!observed.roundOk) {
+      state.roundError = String(observed.roundError || "").slice(0, 200);
+    }
+
+    for (const entry of observed.fetched || []) {
+      if (!entry || !entry.id) {
+        continue;
+      }
+
+      if (entry.held) {
+        const current = state.held[entry.id];
+        state.held[entry.id] = {
+          storeId: entry.storeId,
+          name: entry.name || entry.id,
+          reason: String(entry.held).slice(0, 200),
+          since: current ? current.since : t,
+          seen: t
+        };
+        delete state.failing[entry.id];
+      } else if (entry.ok) {
+        delete state.failing[entry.id];
+        delete state.held[entry.id];
+      } else {
+        const current = state.failing[entry.id];
+        state.failing[entry.id] = {
+          storeId: entry.storeId,
+          name: entry.name || entry.id,
+          error: String(entry.error || "").slice(0, 160),
+          count: current ? current.count + 1 : 1,
+          since: current ? current.since : t,
+          seen: t
+        };
+      }
+    }
+
+    forget(state.failing, t);
+    forget(state.held, t);
+
+    // 쓰기가 한 건도 없던 회차(순위가 그대로라 건너뜀)는 저장이 됐는지 말해 주지 않는다.
+    if (observed.writeFailed > 0) {
+      state.saveFailed = observed.writeFailed;
+    } else if (observed.wrote > 0) {
+      state.saveFailed = 0;
+    }
+
+    for (const remote of observed.remote || []) {
+      const current = state.remote[remote.store] || { streak: 0 };
+      state.remote[remote.store] = remote.ok
+        ? { streak: 0, line: "" }
+        : { streak: (current.streak || 0) + 1, line: String(remote.line || "").slice(0, 200) };
+    }
+  }
+
+  async function checkSite() {
+    if (!baseUrl) {
+      return;
+    }
+
+    const result = await fetchJson(`${baseUrl}/api/dashboard/meta`, SITE_TIMEOUT_MS);
+    const ok = result.ok && result.body && Boolean(result.body.generatedAt);
+
+    state.streak.site = ok ? 0 : state.streak.site + 1;
+
+    if (!ok) {
+      state.siteError = result.error || "순위표 정보가 비어 있음";
+    }
+  }
+
+  // ── 상태 요약 ─────────────────────────────────────────────────────────
+
+  async function listSummary() {
+    if (!baseUrl) {
+      return "";
+    }
+
+    const result = await fetchJson(`${baseUrl}/api/dashboard`, DASHBOARD_TIMEOUT_MS);
+    const sections = result.ok && result.body && Array.isArray(result.body.sections)
+      ? result.body.sections
+      : null;
+
+    if (!sections) {
+      return `• 서점 목록: 확인하지 못했습니다(${escapeSlack(result.error || "응답이 비어 있음")})`;
+    }
+
+    let troubled = 0;
+    const parts = sections.map((section) => {
+      // 파생 목록은 같은 수집을 다시 담은 것이라 세지 않는다(server.js buildStoreStatus).
+      const lists = (section.lists || []).filter((list) => !list.derived);
+      const stale = lists.filter((list) => list.stale).length;
+      const failed = lists.filter((list) => list.error).length;
+      const notes = [stale ? `이전 값 ${stale}` : "", failed ? `오류 ${failed}` : ""].filter(Boolean);
+
+      troubled += stale + failed;
+      return `${storeLabel(section.id)} ${lists.length}개${notes.length ? `(${notes.join(", ")})` : ""}`;
+    });
+
+    return `• 서점 목록: ${parts.join(" · ")} — ${troubled ? "일부가 최신이 아닙니다" : "모두 최신"}`;
+  }
+
+  function rankSummary(t) {
+    const rank = state.rank;
+
+    if (!rank) {
+      return "• 서점 원본 대조: 이 수집기가 뜬 뒤로 아직 검사 전(한 시간에 한 번)";
+    }
+
+    const at = `${when(rank.at, t)} 검사`;
+
+    switch (rank.status) {
+      case 0:
+        return `• 서점 원본 대조: 일치${rank.ok == null ? "" : ` ${rank.ok}건`}, 불일치 없음 (${at})`;
+      case 1:
+        return `• 서점 원본 대조: *불일치 ${rank.bad == null ? "" : `${rank.bad}건`}* (${at})`;
+      case 3:
+        return `• 서점 원본 대조: 일치${rank.ok == null ? "" : ` ${rank.ok}건`} · 일부 값은 다음 수집 대기 중 (${at})`;
+      default:
+        return `• 서점 원본 대조: 검사를 끝까지 돌리지 못했습니다 (${at})`;
+    }
+  }
+
+  async function composeStatus(t) {
+    const open = Object.values(state.open);
+    const lines = [];
+
+    lines.push(
+      open.length
+        ? `⚠️ *도서 순위 대시보드 — 확인이 필요한 오류 ${open.length}건* (${dateTime(t)} 기준)`
+        : `✅ *도서 순위 대시보드 정상* (${dateTime(t)} 기준)`
+    );
+
+    for (const c of open) {
+      lines.push(`• *${c.name}* — ${when(c.since, t)}부터 ${span(t - c.since)}째`);
+      lines.push(`   ${c.detail}`);
+    }
+
+    lines.push(
+      `• 수집: ${intervalMinutes}분마다 도는 중 · 방금 회차 ${state.streak.round ? "실패" : "정상"}`
+    );
+
+    const lists = await listSummary();
+
+    if (lists) {
+      lines.push(lists);
+    }
+
+    if (baseUrl) {
+      lines.push(
+        `• 화면 서버: ${state.streak.site ? `응답 없음(${escapeSlack(state.siteError)})` : "정상 응답"}`
+      );
+    }
+
+    lines.push(rankSummary(t));
+
+    const recent = state.sent.filter((at) => t - at < FORGET_MS).length;
+    lines.push(`• 지난 24시간 오류 알림: ${recent}건`);
+
+    return lines.join("\n") + footer();
+  }
+
+  async function reportIfDue(t) {
+    const slot = dueReportSlot(t, reportAt);
+
+    if (!state.announced) {
+      const hello =
+        "🔔 *슬랙 알림이 연결됐습니다*\n" +
+        `오류가 생기면 바로 알리고, 매일 ${reportAt.join(", ")}에 상태 요약을 보냅니다.\n\n`;
+
+      if (await send(hello + (await composeStatus(t)), "연결 인사")) {
+        state.announced = true;
+        // 인사에 상태가 들어 있다. 같은 자리의 요약을 곧바로 또 보내지 않는다.
+        state.lastReportSlot = slot || state.lastReportSlot;
+      }
+
+      return;
+    }
+
+    if (slot && slot !== state.lastReportSlot) {
+      if (await send(await composeStatus(t), `상태 요약 ${slot}`)) {
+        state.lastReportSlot = slot;
+      }
+    }
+  }
+
+  // ── 밖으로 내놓는 것 ──────────────────────────────────────────────────
+
+  return {
+    // 수집기가 뜰 때 한 번. 적어 둔 상태를 읽고, 한동안 수집이 비었으면 알린다.
+    async start() {
+      await safely("상태 읽기", async () => {
+        state = mergeState(await deps.loadState());
+        savedJson = JSON.stringify(state);
+        const open = Object.keys(state.open).length;
+        log(`    알림  슬랙 알림 켜짐 — 열려 있는 오류 ${open}건 · 요약 ${reportAt.join(", ")} KST`);
+      });
+
+      await safely("공백 확인", async () => {
+        // 처음 연결할 때는 지난 공백을 알리지 않는다. 인사가 먼저다.
+        if (!baseUrl || !state.announced) {
+          return;
+        }
+
+        const t = now();
+        const meta = await fetchJson(`${baseUrl}/api/dashboard/meta`, SITE_TIMEOUT_MS);
+        const last = Date.parse((meta.body && meta.body.lastCheckedAt) || "");
+
+        if (!meta.ok || !Number.isFinite(last) || t - last <= GAP_LIMIT_MS) {
+          return;
+        }
+
+        const text =
+          `⚠️ *순위 수집이 멈춰 있었습니다* (${dateTime(t)})\n` +
+          `• ${when(last, t)}부터 ${span(t - last)} 동안 수집 기록이 없습니다.\n` +
+          "• 지금 수집기가 다시 떠서 이번 회차부터 이어서 모읍니다." +
+          footer();
+
+        if (await send(text, "수집 공백")) {
+          state.sent.push(t);
+        }
+
+        await persist();
+      });
+    },
+
+    // 회차가 끝날 때마다. observed = { roundOk, roundError, fetched, writeFailed, wrote, remote }
+    async afterRound(observed) {
+      await safely("회차 알림", async () => {
+        const t = now();
+
+        observeRound(observed || {}, t);
+        await checkSite();
+        await settle(ownedByRound, roundConditions(t), t);
+        await reportIfDue(t);
+        await persist();
+      });
+    },
+
+    // 순위 대조 검사가 끝날 때마다. check = { status, report } 또는 null(검사를 안 돌림).
+    async afterRankCheck(check) {
+      if (!check) {
+        return;
+      }
+
+      await safely("대조 알림", async () => {
+        const t = now();
+        const report = check.report && typeof check.report === "object" ? check.report : null;
+        const mismatches = report && Array.isArray(report.fixedProblems) ? report.fixedProblems : [];
+        const active = new Map();
+
+        state.rank = {
+          status: check.status,
+          at: t,
+          ok: report && Number.isFinite(report.fixedOk) ? report.fixedOk : null,
+          bad: report ? mismatches.length : null
+        };
+
+        if (check.status === 1) {
+          const shown = mismatches.slice(0, 5).map((line) => escapeSlack(line));
+          const more = mismatches.length > 5 ? `\n   … ${mismatches.length - 5}건 더` : "";
+
+          active.set("rank", {
+            name: "순위 불일치 — 화면 순위가 서점과 다름",
+            detail: shown.length
+              ? shown.join("\n   ") + more
+              : "어느 책인지는 수집 기록의 “순위 대조 검사” 부분에 있습니다.",
+            hint: "방금 수집한 값인데도 서점 페이지와 다릅니다. 수집 코드 점검이 필요합니다."
+          });
+        } else if (check.status !== 0 && state.open.rank) {
+          // 판정을 못 내린 검사(값이 묵었거나 검사기가 못 돎)로는 불일치를 닫지 않는다.
+          const { name, detail, hint } = state.open.rank;
+          active.set("rank", { name, detail, hint });
+        }
+
+        if (report && Array.isArray(report.lag)) {
+          // 이전 값 표시가 붙은 목록은 위의 "수집 실패"·"장시간 보류"가 이미 맡고 있다.
+          const late = report.lag.filter(
+            (group) => group && !group.stale && group.over >= LAG_OVER_MINUTES
+          );
+
+          state.streak.lag = late.length ? state.streak.lag + 1 : 0;
+          state.lagDetail = late
+            .slice(0, 6)
+            .map((group) => `${group.where} ${span(group.age * MINUTE)} 전 수집(예정보다 ${span(group.over * MINUTE)} 늦음)`);
+        }
+
+        if (state.streak.lag >= REPEAT) {
+          active.set("lag", {
+            name: "수집 지연",
+            detail: escapeSlack(state.lagDetail.join(" · ")),
+            hint: "수집은 돌고 있지만 이 목록들이 예정 시각을 넘겨도 새로 들어오지 않습니다."
+          });
+        }
+
+        await settle((key) => key === "rank" || key === "lag", active, t);
+        await persist();
+      });
+    }
+  };
+}
+
+const OFF = {
+  async start() {},
+  async afterRound() {},
+  async afterRankCheck() {}
+};
+
+// 수집기용. 슬랙 주소가 없거나 dry-run 이면 아무것도 하지 않는 것을 돌려준다 —
+// dry-run 수집기(EKS 시험 가동)는 실제 수집기와 나란히 돌기 때문에, 둘 다 보내면
+// 같은 오류가 두 번씩 온다.
+function createCollectorNotifier(server) {
+  try {
+    return buildCollectorNotifier(server);
+  } catch (error) {
+    // 알림을 못 차렸다고 수집기가 못 뜨면 안 된다.
+    console.log(`    알림  슬랙 알림 꺼짐 — 준비 중 오류: ${error && error.message}`);
+    return OFF;
+  }
+}
+
+function buildCollectorNotifier(server) {
+  const webhook = String(process.env.SLACK_WEBHOOK_URL || "").trim();
+
+  if (!webhook) {
+    console.log("    알림  슬랙 알림 꺼짐 — SLACK_WEBHOOK_URL 이 없다");
+    return OFF;
+  }
+
+  if (server.isDryRun()) {
+    console.log("    알림  슬랙 알림 꺼짐 — dry-run 수집기는 보내지 않는다");
+    return OFF;
+  }
+
+  const runUrl =
+    process.env.GITHUB_SERVER_URL && process.env.GITHUB_REPOSITORY && process.env.GITHUB_RUN_ID
+      ? `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`
+      : "";
+
+  return createNotifier({
+    post: (text) => postSlack(text, { webhook }),
+    baseUrl: process.env.BASE_URL || "",
+    runUrl,
+    reportAt: process.env.SLACK_REPORT_AT || "",
+    intervalMinutes: server.COLLECT_INTERVAL_MINUTES,
+    async loadState() {
+      const entry = await server.readPersistedSource(STATE_ID);
+      return entry && entry.payload ? entry.payload.state : null;
+    },
+    async saveState(state) {
+      // items 는 비워 둔다. readPersistedSource 가 items 배열이 있는 행만 읽는다.
+      await server.writePersistedSource(
+        STATE_ID,
+        { items: [], checkedAt: new Date().toISOString(), state },
+        Date.now() + STATE_TTL_MS
+      );
+    }
+  });
+}
+
+module.exports = {
+  createNotifier,
+  createCollectorNotifier,
+  dueReportSlot,
+  parseReportAt,
+  STATE_ID
+};

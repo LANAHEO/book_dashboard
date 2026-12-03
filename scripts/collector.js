@@ -11,6 +11,7 @@
 //
 // COLLECT_DRY_RUN=1 이면 서점은 실제로 긁되 Supabase 에는 쓰지 않는다(server.js isDryRun).
 // COLLECT_ALIVE_FILE 을 주면 회차마다 그 파일을 갱신한다 — 파드 liveness 검사가 본다.
+// SLACK_WEBHOOK_URL 을 주면 오류와 하루 요약을 슬랙으로 보낸다(scripts/notifier.js).
 //
 // 한 프로세스가 마감까지 살아 있으면서 5분마다 돈다. 회차마다 새로 띄우면 메모리가
 // 비어서 매번 Supabase 에서 목록 230여 개(약 11MB)를 다시 읽게 된다.
@@ -21,9 +22,11 @@
 
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 const server = require("../server.js");
+const { createCollectorNotifier } = require("./notifier.js");
 
 function parseArgs(argv) {
   const args = {};
@@ -175,7 +178,9 @@ function logRoundStats(stats) {
   }
 
   const writeFailed = writes.reduce((sum, [, n]) => sum + n.failed, 0);
-  return { failedLists: failed.length, writeFailed, tried: stats.fetched.length };
+  // wrote 는 실제로 보낸 쓰기(성공+실패)다. 알림이 "저장이 다시 된다"를 이걸로 안다.
+  const wrote = writes.reduce((sum, [, n]) => sum + n.ok + n.failed, 0);
+  return { failedLists: failed.length, writeFailed, wrote, tried: stats.fetched.length };
 }
 
 // 한 시간마다 지난 한 시간을 한 줄로 묶는다. 로그를 위로 넘겨 보지 않아도
@@ -220,9 +225,12 @@ function describeResult(result) {
 
 // Vercel 에게 맡은 서점(알라딘)을 받아 달라고 한다. 실패해도 이 회차의 교보·예스24
 // 수집은 그대로 한다. 연속으로 실패하면 마감 때 빨간 표시로 알린다.
+// 돌려주는 것은 서점별 결과 [{ store, ok, line }] 다 — 알림이 연속 실패를 센다.
 async function collectRemoteRows(scope) {
+  const results = [];
+
   if (!REMOTE_STORES.length) {
-    return;
+    return results;
   }
 
   const base = String(process.env.BASE_URL || "").trim().replace(/\/$/, "");
@@ -234,7 +242,11 @@ async function collectRemoteRows(scope) {
       console.log(`${stamp()} Vercel 수집 건너뜀 — BASE_URL 이나 COLLECT_SECRET 이 없다`);
       problems.add("Vercel 에 알라딘 수집을 부탁하지 못했다(BASE_URL 또는 COLLECT_SECRET 없음).");
     }
-    return;
+    return REMOTE_STORES.map((store) => ({
+      store,
+      ok: false,
+      line: "수집을 부탁할 주소(BASE_URL)나 비밀값(COLLECT_SECRET)이 없음"
+    }));
   }
 
   for (const store of REMOTE_STORES) {
@@ -259,29 +271,47 @@ async function collectRemoteRows(scope) {
 
     remoteFailStreak = ok ? 0 : remoteFailStreak + 1;
     console.log(`${stamp()} vercel:${store.padEnd(6)} scope=${scope.padEnd(8)} ${line}`);
+    results.push({ store, ok, line });
 
     if (remoteFailStreak >= 5) {
       problems.add("Vercel 의 알라딘 수집이 5회 넘게 연속 실패한 적이 있다.");
     }
   }
+
+  return results;
 }
 
 // 서점 페이지를 직접 열어 배포된 화면의 순위와 견준다. 결과로 순환을 멈추지 않는다
 // — 검사가 수집을 멈추게 했다가 네 번 당했다(collect.yml 맨 위 설명).
+//
+// 돌려주는 것은 { status, report } 다. report 는 검사기가 --report 파일에 적은 숫자와
+// 어긋난 줄이고, 알림이 슬랙에 그대로 옮긴다. 검사를 안 돌렸으면 null.
 function runRankCheck() {
   const base = String(process.env.BASE_URL || "").trim();
 
   if (!base) {
     console.log("--- 순위 대조 검사 건너뜀 (BASE_URL 없음)");
-    return;
+    return null;
   }
 
   console.log("--- 순위 대조 검사");
+  const reportFile = path.join(os.tmpdir(), `check-ranks-${process.pid}.json`);
+  // 지난 검사가 남긴 파일을 이번 결과로 읽지 않게 먼저 지운다.
+  fs.rmSync(reportFile, { force: true });
   const result = spawnSync(
     process.execPath,
-    [path.join(__dirname, "check-ranks.js"), "--base", base, "--books", "4"],
+    [path.join(__dirname, "check-ranks.js"), "--base", base, "--books", "4", "--report", reportFile],
     { stdio: "inherit", timeout: CHECK_TIMEOUT_MS }
   );
+  let report = null;
+
+  try {
+    report = JSON.parse(fs.readFileSync(reportFile, "utf8"));
+    fs.rmSync(reportFile, { force: true });
+  } catch (error) {
+    // 검사기가 적기 전에 죽었거나 시간 초과. 종료 코드만으로 판단한다.
+    report = null;
+  }
 
   switch (result.status) {
     case 0:
@@ -300,6 +330,8 @@ function runRankCheck() {
       // 2(검사기가 배포나 서점 페이지를 못 엶)이거나 시간 초과. 수집의 문제가 아니다.
       console.log(`--- 검사기를 끝까지 돌리지 못했다(${result.status ?? "시간 초과"}). 계속 수집한다.`);
   }
+
+  return { status: result.status, report };
 }
 
 // 회차가 끝날 때마다 갱신한다. 서점 요청이 어딘가에서 영영 걸려 루프가 멈추면
@@ -351,6 +383,11 @@ async function main() {
   // 첫 회차(전수면 2분쯤)가 끝나기 전에 liveness 가 낡았다고 보지 않게 먼저 한 번 남긴다.
   touchAliveFile();
 
+  // 슬랙 알림. 주소가 없으면 아무것도 하지 않는 것이 온다. 여기서 무엇이 실패해도
+  // 수집은 그대로 간다(notifier.js 가 오류를 삼킨다).
+  const notifier = createCollectorNotifier(server);
+  await notifier.start();
+
   for (;;) {
     const hour = new Date().getUTCHours();
     const kstHour = new Date(Date.now() + KST_OFFSET_MS).getUTCHours();
@@ -369,25 +406,29 @@ async function main() {
     round += 1;
     const roundStartedAt = Date.now();
     let roundOk = false;
+    let roundError = "";
     console.log(`${stamp()} ▶ 회차 #${round} 시작 scope=${scope}`);
     server.takeRoundStats(); // 회차 사이에 쌓인 것은 버리고 이 회차 것만 센다.
 
     // 알라딘을 먼저 받아 둔다. 그래야 바로 뒤의 스냅샷이 이번 회차의 알라딘을 싣는다.
-    await collectRemoteRows(scope);
+    const remote = await collectRemoteRows(scope);
 
     try {
       const result = await server.runCollection({ scope });
       roundOk = Boolean(result.ok);
+      roundError = roundOk ? "" : result.error || result.storageError || "";
       console.log(
         `${stamp()} ${roundOk ? "✔" : "✖"} 회차 #${round} ${roundOk ? "끝" : "실패"} scope=${scope} ${(result.elapsedMs / 1000 || 0).toFixed(1)}초 · ${describeResult(result)}`
       );
       failStreak = roundOk ? 0 : failStreak + 1;
     } catch (error) {
       failStreak += 1;
+      roundError = (error && error.message) || String(error);
       console.error(`${stamp()} ✖ 회차 #${round} 실패 scope=${scope}:`, error);
     }
 
-    const counted = logRoundStats(server.takeRoundStats());
+    const stats = server.takeRoundStats();
+    const counted = logRoundStats(stats);
     hourly.rounds += 1;
     hourly.failedRounds += roundOk ? 0 : 1;
     hourly.failedLists += counted.failedLists;
@@ -405,13 +446,22 @@ async function main() {
 
     touchAliveFile();
 
+    await notifier.afterRound({
+      roundOk,
+      roundError,
+      fetched: stats.fetched,
+      writeFailed: counted.writeFailed,
+      wrote: counted.wrote,
+      remote
+    });
+
     if (args.once) {
       break;
     }
 
     if (lastCheckHour !== hour) {
       lastCheckHour = hour;
-      runRankCheck();
+      await notifier.afterRankCheck(runRankCheck());
     }
 
     scope = "realtime";

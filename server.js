@@ -5022,6 +5022,9 @@ module.exports.runCollection = runCollection;
 module.exports.describeCollectRole = describeCollectRole;
 module.exports.isDryRun = isDryRun;
 module.exports.takeRoundStats = takeRoundStats;
+// 수집기의 슬랙 알림이 "열려 있는 오류"를 한 행에 적어 두는 데 쓴다(scripts/notifier.js).
+module.exports.readPersistedSource = readPersistedSource;
+module.exports.writePersistedSource = writePersistedSource;
 module.exports.COLLECT_INTERVAL_MINUTES = COLLECT_INTERVAL_MINUTES;
 
 // Vercel은 이 파일을 require해서 핸들러만 쓰므로 리스너를 열면 안 된다.
