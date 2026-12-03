@@ -14,8 +14,8 @@
 // "오류"로 치는 것과 그 기준(전부 아래 상수):
 //   - 목록을 못 받음   같은 목록이 연달아 2번, 또는 한 회차에 한 서점에서 10개 이상
 //                       (서점이 막았거나 내려간 것).
-//                       목록 몇 개가 한 번 시간 초과 나는 것은 흔하고, 실패한 목록은 20분쯤
-//                       뒤에 저절로 다시 받으므로(server.js loadSource 의 catch) 그때도 안
+//                       목록 몇 개가 한 번 시간 초과 나는 것은 흔하고, 실패한 목록은 2분·5분
+//                       뒤에 저절로 다시 받으므로(server.js fetchFailedAt) 5분 가까이 거듭 안
 //                       되면 알린다. 처음에는 3개부터 바로 알렸는데, 2026-12-03 에 전수 수집
 //                       84개 중 4개가 시간 초과 난 것만으로 알림이 갔다 — 화면의 순위는 멀쩡했다.
 //   - 저장 실패        한 건이라도 바로.
@@ -573,7 +573,7 @@ function createNotifier(deps) {
       active.set(`store:${storeId}`, {
         name: `${storeLabel(storeId)} 목록 수집 실패`,
         detail: `${group.length}개 목록을 못 받고 있습니다 — ${escapeSlack(names)}${more} · 오류: ${escapeSlack(group[0].error || "문구 없음")}`,
-        hint: "화면에는 직전에 받은 순위가 그대로 남아 있습니다. 20분쯤 뒤부터 저절로 다시 받아 봅니다."
+        hint: "화면에는 직전에 받은 순위가 그대로 남아 있습니다. 저절로 다시 받아 봅니다(처음 2분 뒤, 거듭 안 되면 20분 간격)."
       });
     }
 
@@ -1107,6 +1107,11 @@ function createNotifier(deps) {
   // ── 밖으로 내놓는 것 ──────────────────────────────────────────────────
 
   return {
+    // 지금 못 받고 있다고 적혀 있는 목록. 다시 뜬 수집기가 첫 회차에 다시 받으려고 읽는다.
+    failingIds() {
+      return Object.keys((state && state.failing) || {});
+    },
+
     // 수집기가 뜰 때 한 번. 적어 둔 상태를 읽고, 한동안 수집이 비었으면 알린다.
     async start() {
       await safely("상태 읽기", async () => {
@@ -1267,6 +1272,9 @@ function createNotifier(deps) {
 }
 
 const OFF = {
+  failingIds() {
+    return [];
+  },
   async start() {},
   async afterRound() {},
   async afterRankCheck() {}

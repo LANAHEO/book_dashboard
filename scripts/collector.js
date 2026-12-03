@@ -98,6 +98,35 @@ let staleWarn = false;
 let remoteFailStreak = 0;
 let remoteSkipLogged = false;
 
+// Vercel 이 "서점이 막아서 쉰다"고 알려 온 서점과 그 끝. 그동안은 Vercel 을 부르지 않는다.
+// Vercel 은 요청마다 새로 뜰 수 있어 "쉬는 중"이라는 기억이 이어진다는 보장이 없다 — 막힌
+// 서점을 1분마다 다시 두드리지 않으려면 오래 떠 있는 이쪽이 지켜야 한다. 거듭 막히면 더 길게
+// 쉰다(server.js 의 HOST_REST_STEPS_MS 와 같은 걸음).
+const REMOTE_REST_STEPS_MS = [2, 5, 15, 30].map((minutes) => minutes * 60 * 1000);
+const REMOTE_REST_FORGET_MS = 60 * 60 * 1000;
+const remoteRest = new Map();
+
+// Vercel 의 답에 실려 온 "쉬는 서점"을 받아 적는다. 쉬기로 했으면 그 끝(ms), 아니면 0.
+function noteRemoteRest(store, rest, now = Date.now()) {
+  const entries = (Array.isArray(rest) ? rest : []).filter(
+    (entry) => entry && Number(entry.until) > now
+  );
+
+  if (!entries.length) {
+    return 0;
+  }
+
+  const known = remoteRest.get(store) || { until: 0, level: 0 };
+  const level = known.until && now - known.until > REMOTE_REST_FORGET_MS ? 0 : known.level;
+  const step = REMOTE_REST_STEPS_MS[Math.min(level, REMOTE_REST_STEPS_MS.length - 1)];
+  const asked = Math.max(...entries.map((entry) => Number(entry.until)));
+  // Vercel 이 알려 준 끝과 이쪽 걸음 가운데 더 긴 쪽. 한 시간을 넘기지는 않는다.
+  const until = Math.min(now + 60 * 60 * 1000, Math.max(asked, now + step));
+
+  remoteRest.set(store, { until, level: level + 1, reason: String(entries[0].reason || "") });
+  return until;
+}
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 // 로그 시각은 한국 시간으로 날짜까지 찍는다. 파드 로그는 며칠씩 이어지고, 보는 사람이
@@ -242,7 +271,14 @@ function describeFollow(follow) {
   }
 
   const reloaded = follow.reloaded || {};
-  const names = { new: "새로", behind: "뒤처진 것", settle: "그대로인지", confirm: "재확인", rotate: "돌려 보기" };
+  const names = {
+    new: "새로",
+    behind: "뒤처진 것",
+    settle: "그대로인지",
+    confirm: "재확인",
+    retry: "실패해서 다시",
+    rotate: "돌려 보기"
+  };
 
   for (const [key, label] of Object.entries(names)) {
     if (reloaded[key]) {
@@ -312,6 +348,16 @@ async function collectRemoteRows(scope) {
     // 전수 수집에서 놓친 변화. 답을 못 받았으면 null 로 둔다 — "없었다"([])와 다르다.
     let late = null;
 
+    // 서점이 막아서 쉬는 중이면 부르지 않는다. 실패로 세므로 이어지면 알림이 간다.
+    const resting = remoteRest.get(store);
+
+    if (resting && resting.until > Date.now()) {
+      line = `부르지 않음 — 서점이 요청을 막아 ${kst(resting.until).slice(11, 16)} KST 까지 쉰다${resting.reason ? ` (${resting.reason})` : ""}`;
+      console.log(`${stamp()} vercel:${store.padEnd(6)} scope=${scope.padEnd(8)} ${line}`);
+      results.push({ store, ok: false, line, follow: null, late: null });
+      continue;
+    }
+
     try {
       const response = await fetch(
         `${base}/api/collect-rows?store=${encodeURIComponent(store)}&scope=${scope}`,
@@ -326,6 +372,12 @@ async function collectRemoteRows(scope) {
       line = `HTTP ${response.status} · ${((body.elapsedMs || 0) / 1000).toFixed(1)}초 · ${ok ? what : body.error || "실패"}`;
       follow = body.follow && typeof body.follow === "object" ? body.follow : null;
       late = ok && Array.isArray(body.late) ? body.late : null;
+
+      const restUntil = noteRemoteRest(store, body.rest);
+
+      if (restUntil) {
+        line += ` · 서점이 요청을 막아 ${kst(restUntil).slice(11, 16)} KST 까지 쉰다`;
+      }
     } catch (error) {
       line = `요청 실패 — ${error.message}`;
     }
@@ -464,6 +516,20 @@ async function main() {
   // 수집은 그대로 간다(notifier.js 가 오류를 삼킨다).
   const notifier = createCollectorNotifier(server);
   await notifier.start();
+
+  // 직전 수집기가 못 받고 있던 목록을 첫 회차가 바로 다시 받게 한다. 실패한 목록은 프로세스가
+  // 기억하는데(server.js fetchFailedAt), 수집기가 다시 뜨면 그 기억이 사라진다 — 알림 상태에
+  // 남은 것을 넘겨준다. 여기서 무엇이 잘못돼도 수집은 그대로 간다.
+  try {
+    const pending = typeof notifier.failingIds === "function" ? notifier.failingIds() : [];
+    const taken = server.rememberFailedSources(pending);
+
+    if (taken) {
+      console.log(`${stamp()} 못 받고 있던 목록 ${taken}개를 첫 회차에 다시 받는다`);
+    }
+  } catch (error) {
+    console.error(`${stamp()} 못 받고 있던 목록을 넘겨받지 못했다:`, error.message);
+  }
 
   for (;;) {
     const hour = new Date().getUTCHours();
