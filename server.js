@@ -230,6 +230,8 @@ const ALADIN_PAGES_FOR_100 = 2;
 // 두드린다.
 // 한도: 서점이 정말로 그만큼만 내주게 바뀐 것이라면 언제까지나 옛 목록을 보여 줄 수는
 // 없다. 전수 수집 두 번(12시간)이 지나도 그대로면 받은 대로 싣는다.
+//
+// 받다가 실패한 목록도 같은 간격 뒤에 다시 받는다(loadSource 의 catch).
 const INCOMPLETE_RETRY_MS = 20 * 60 * 1000;
 const INCOMPLETE_HOLD_LIMIT_MS = 12 * 60 * 60 * 1000;
 // 끊긴 흔적이 없어도 "절반 아래로 줄었다"만으로 붙드는 조건(findHoldReason)을 적용할
@@ -3462,7 +3464,20 @@ async function loadSource(id, options = {}) {
       fallback: cached ? "메모리 값" : persisted ? "저장된 값" : "없음"
     });
 
+    // 실패한 목록은 잠시 뒤에 다시 받아 본다.
+    //
+    // 대신 쓰는 값의 유효 기간이 아직 길게 남아 있을 때가 문제였다 — 전수 수집이 멀쩡한
+    // 목록을 다시 받다가 한 쪽이 시간 초과로 실패한 경우다. 그대로 두면 그 목록은 다음
+    // 전수 수집까지 여섯 시간 동안 다시 받아지지 않고, 그동안 슬랙에는 "못 받고 있다"가
+    // 열린 채로 남는다(2026-12-03 11:54, 예스24 4개). 유효 기간을 당겨 두면 그 뒤 처음
+    // 스냅샷을 다시 만들 때 저절로 다시 받는다. 이미 지난 유효 기간은 건드리지 않는다.
+    const retryAt = now + INCOMPLETE_RETRY_MS;
+
     if (cached) {
+      if (cached.expiresAt > retryAt) {
+        cache.set(id, { ...cached, expiresAt: retryAt });
+      }
+
       return {
         ...cached.payload,
         warning: `새 수집에 실패해 최근 캐시를 보여줍니다. ${message}`,
@@ -3472,7 +3487,7 @@ async function loadSource(id, options = {}) {
     }
 
     if (persisted) {
-      cache.set(id, persisted);
+      cache.set(id, persisted.expiresAt > retryAt ? { ...persisted, expiresAt: retryAt } : persisted);
       return {
         ...persisted.payload,
         warning: `새 수집에 실패해 저장된 최근 순위를 보여줍니다. ${message}`,
