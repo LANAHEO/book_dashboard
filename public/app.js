@@ -2307,6 +2307,13 @@ function scheduleDashboardRefresh() {
   const delay = state.dashboard ? Math.max(collectIntervalMs(), 60_000) : 30_000;
 
   state.refreshTimer = window.setTimeout(() => {
+    // 가려진 탭은 묻지 않는다. 확인 주기가 1분이 된 뒤로는 종일 열어만 둔 탭 하나가 하루
+    // 1,440번 서버를 깨운다. 탭으로 돌아오면 그 순간 바로 묻는다(watchTabReturn).
+    if (state.dashboard && document.visibilityState === "hidden") {
+      scheduleDashboardRefresh();
+      return;
+    }
+
     // 저장된 순위표를 읽기만 한다. 예전에는 여기서 서점까지 확인시켰는데
     // (refresh=quick), 그러면 열어 둔 탭 하나하나가 5분마다 서버에게 서점을
     // 돌게 해서 수집기를 하나 더 돌리는 셈이었다 — Vercel CPU 한도를 넘긴 원인

@@ -54,12 +54,11 @@ function parseArgs(argv) {
 
 const args = parseArgs(process.argv.slice(2));
 
-// 시계의 5분 경계 + 60초(:01 :06 :11 …)에 깨운다. 교보 실시간은 매시 정각에 새
-// 기준을 올리므로 정각 직후에 들여다봐야 1분 안에 잡는다. 0초로 두면 서점이 갈아
-// 끼우는 순간과 겹쳐 이전 기준을 받을 수 있다. PC 의 알라딘 수집은 경계(+0초)에
-// 돌므로, 그쪽이 바꾼 값도 이 회차가 바로 싣는다.
+// 시계의 경계에서 조금 지나 깨운다(1분 주기면 매분 15초). 딱 경계(0초)에 두면 서점이 순위를
+// 갈아 끼우는 순간과 겹쳐 이전 기준을 받을 수 있다.
+// (5분 주기이던 때는 경계 + 60초, 곧 :01 :06 :11 … 이었다.)
 const INTERVAL_MS = server.COLLECT_INTERVAL_MINUTES * 60 * 1000;
-const OFFSET_MS = 60 * 1000;
+const OFFSET_MS = Math.min(60 * 1000, INTERVAL_MS / 4);
 
 // 전부 다시 받는 전수 수집은 6시간에 한 번(UTC 00·06·12·18시 = 한국 09·15·21·03시).
 //
@@ -78,6 +77,11 @@ const ALL_SCOPE_HOURS = new Set([0, 6, 12, 18]);
 
 // 순위 대조 검사는 서점 페이지를 여러 장 여는 일이라 한 시간에 한 번.
 const CHECK_TIMEOUT_MS = 10 * 60 * 1000;
+// 그 검사를 돌리는 때(매시 이 분 이후 첫 회차). 검사가 도는 1~2분 동안은 수집 회차가 쉬는데,
+// 정각 직후에 두면 서점이 실시간 순위를 갈아 끼우는 때(교보 :02, 알라딘 :12 무렵)와 겹쳐
+// 그 변화를 늦게 알아챈다. 분야 목록이 따라오는 것(10분 재확인)까지 끝난 뒤, admin 의 매시
+// 40분 작업보다는 앞에 둔다.
+const CHECK_MINUTE = 25;
 
 // 이 러너가 직접 못 받는 서점은 Vercel(서울)에게 받아 달라고 한다. 지금은 알라딘이다
 // — 해외 접속을 막아 이 러너(미국)에서는 403 이지만 Vercel 에서는 받아진다.
@@ -576,7 +580,9 @@ async function main() {
       break;
     }
 
-    if (lastCheckHour !== hour) {
+    // 한 시간에 한 번, 매시 CHECK_MINUTE 분 이후 첫 회차 뒤에. 막 뜬 수집기는 그 시각을
+    // 기다리지 않고 첫 회차 뒤에 한 번 돌린다(코드를 올린 직후 서점과 맞는지 바로 본다).
+    if (lastCheckHour !== hour && (lastCheckHour === -1 || new Date().getUTCMinutes() >= CHECK_MINUTE)) {
       lastCheckHour = hour;
       await notifier.afterRankCheck(runRankCheck());
     }

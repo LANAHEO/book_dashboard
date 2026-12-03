@@ -19,9 +19,9 @@
 //                       되면 알린다. 처음에는 3개부터 바로 알렸는데, 2026-12-03 에 전수 수집
 //                       84개 중 4개가 시간 초과 난 것만으로 알림이 갔다 — 화면의 순위는 멀쩡했다.
 //   - 저장 실패        한 건이라도 바로.
-//   - 회차 실패        연달아 2번(10분).
-//   - 알라딘 요청 실패 연달아 2번. Actions 수집기는 알라딘을 Vercel 에 부탁한다.
-//   - 화면 응답 없음   /api/dashboard/meta 가 연달아 2번 안 열림.
+//   - 회차 실패        5분 가까이 연달아(STREAK_MIN_MS — 회차가 1분이라 횟수만 세지 않는다).
+//   - 알라딘 요청 실패 5분 가까이 연달아. Actions 수집기는 알라딘을 Vercel 에 부탁한다.
+//   - 화면 응답 없음   /api/dashboard/meta 가 연달아 2번 안 열림(5분 간격으로 묻는다).
 //   - 순위 불일치      check-ranks.js 가 1 로 끝남(방금 받은 값이 서점과 다름).
 //   - 수집 지연        check-ranks.js 가 본 묵은 목록이 2시간 넘게, 두 검사 연속.
 //   - 서점보다 늦음    check-ranks.js 가 같은 책·같은 목록의 순위를 두 검사 연속(한 시간 넘게)
@@ -58,6 +58,15 @@ const FORGET_MS = 24 * HOUR;
 const LAG_OVER_MINUTES = 120;
 const STORE_BURST = 10;
 const REPEAT = 2;
+// "연달아 실패"로 치려면 처음 실패한 때부터 이만큼은 지나 있어야 한다.
+//
+// 수집 회차가 5분이던 때는 "연달아 2번"이 곧 5분 넘게 안 된 것이었다. 회차가 1분이 된 뒤로
+// (2026-12-03) 횟수만 세면 서점이나 Vercel 이 2분 삐끗한 것으로 알림이 간다. 그래서 횟수와
+// 시간을 같이 본다 — 5분 회차에서는 예전과 똑같이 두 번째 실패에, 1분 회차에서는 다섯 번쯤
+// 연달아 실패했을 때 알린다. 어느 쪽이든 "5분 가까이 계속 안 됨"이다.
+const STREAK_MIN_MS = 4.5 * MINUTE;
+// 화면이 열리는지는 회차마다 묻지 않고 이 간격으로 묻는다(연달아 2번이면 10분쯤).
+const SITE_CHECK_EVERY_MS = 4.5 * MINUTE;
 const SITE_TIMEOUT_MS = 15 * 1000;
 const DASHBOARD_TIMEOUT_MS = 30 * 1000;
 
@@ -93,7 +102,8 @@ function newState() {
     held: {},
     // Vercel 에 부탁한 서점. storeId → { streak, line }
     remote: {},
-    streak: { round: 0, site: 0, lag: 0 },
+    // roundSince 는 회차가 연달아 실패하기 시작한 때(STREAK_MIN_MS).
+    streak: { round: 0, site: 0, lag: 0, roundSince: 0 },
     roundError: "",
     siteError: "",
     saveFailed: 0,
@@ -532,7 +542,7 @@ function createNotifier(deps) {
   function roundConditions(t) {
     const active = new Map();
 
-    if (state.streak.round >= REPEAT) {
+    if (state.streak.round >= REPEAT && t - (state.streak.roundSince || t) >= STREAK_MIN_MS) {
       active.set("round", {
         name: "수집 회차 연속 실패",
         detail: `${state.streak.round}회 연속 실패 — ${escapeSlack(state.roundError || "원인 문구 없음")}`,
@@ -549,7 +559,10 @@ function createNotifier(deps) {
     }
 
     for (const [storeId, group] of failingByStore) {
-      if (group.length < STORE_BURST && !group.some((entry) => entry.count >= REPEAT)) {
+      if (
+        group.length < STORE_BURST &&
+        !group.some((entry) => entry.count >= REPEAT && t - entry.since >= STREAK_MIN_MS)
+      ) {
         continue;
       }
 
@@ -573,7 +586,7 @@ function createNotifier(deps) {
     }
 
     for (const [storeId, remote] of Object.entries(state.remote)) {
-      if ((remote.streak || 0) < REPEAT) {
+      if ((remote.streak || 0) < REPEAT || t - (remote.since || t) < STREAK_MIN_MS) {
         continue;
       }
 
@@ -623,7 +636,16 @@ function createNotifier(deps) {
     ROUND_KINDS.includes(key) || ROUND_PREFIXES.some((prefix) => key.startsWith(prefix));
 
   function observeRound(observed, t) {
-    state.streak.round = observed.roundOk ? 0 : state.streak.round + 1;
+    if (observed.roundOk) {
+      state.streak.round = 0;
+      state.streak.roundSince = 0;
+    } else {
+      state.streak.round += 1;
+      // 시작한 때를 모르는 채 이어지던 실패(이 값을 적기 전의 기록)는 이미 오래된 것으로 친다.
+      state.streak.roundSince =
+        state.streak.roundSince || (state.streak.round > 1 ? t - STREAK_MIN_MS : t);
+    }
+
     state.day.since = state.day.since || t;
 
     if (!observed.roundOk) {
@@ -710,7 +732,12 @@ function createNotifier(deps) {
       const current = state.remote[remote.store] || { streak: 0 };
       state.remote[remote.store] = remote.ok
         ? { streak: 0, line: "" }
-        : { streak: (current.streak || 0) + 1, line: String(remote.line || "").slice(0, 200) };
+        : {
+            streak: (current.streak || 0) + 1,
+            line: String(remote.line || "").slice(0, 200),
+            // 연달아 실패하기 시작한 때. 모르는 채 이어지던 실패는 이미 오래된 것으로 친다.
+            since: current.streak ? current.since || t - STREAK_MIN_MS : t
+          };
     }
 
     // 서점이 일간·주간·월간을 새로 올린 것을 알아챈 때(server.js followStores).
@@ -745,10 +772,19 @@ function createNotifier(deps) {
     }
   }
 
-  async function checkSite() {
+  let lastSiteCheckAt = 0;
+
+  async function checkSite(t) {
     if (!baseUrl) {
       return;
     }
+
+    // 회차마다(1분) 묻지 않는다. 화면이 열리는지는 5분에 한 번이면 충분하다.
+    if (t - lastSiteCheckAt < SITE_CHECK_EVERY_MS) {
+      return;
+    }
+
+    lastSiteCheckAt = t;
 
     const result = await fetchJson(`${baseUrl}/api/dashboard/meta`, SITE_TIMEOUT_MS);
     const ok = result.ok && result.body && Boolean(result.body.generatedAt);
@@ -1120,7 +1156,7 @@ function createNotifier(deps) {
         const t = now();
 
         observeRound(observed || {}, t);
-        await checkSite();
+        await checkSite(t);
         await settle(ownedByRound, roundConditions(t), t);
         await reportIfDue(t);
         await persist();
