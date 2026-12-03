@@ -130,7 +130,8 @@ function newDay() {
     checks: [],
     // 서점이 일간·주간·월간 순위를 새로 올린 것을 알아챈 때. { label, at }
     flips: [],
-    // 전수 수집(6시간마다 전부 다시 받아 견줌). { at, late } — late 는 그제야 찾은 변화 수.
+    // 전수 수집(6시간마다 전부 다시 받아 견줌). { at, late, unsure? } — late 는 그제야 찾은
+    // 변화 수, unsure 는 견줄 값을 다 읽지 못해 일부 서점을 확인하지 못했다는 표시.
     sweeps: [],
     // 전수 수집이 그제야 찾은 변화. { storeId, name, group, at }
     late: []
@@ -714,7 +715,7 @@ function createNotifier(deps) {
 
     // 서점이 일간·주간·월간을 새로 올린 것을 알아챈 때(server.js followStores).
     for (const follow of observed.follow || []) {
-      for (const flip of (follow && follow.flips) || []) {
+      for (const flip of follow && Array.isArray(follow.flips) ? follow.flips : []) {
         if (flip && flip.label) {
           state.day.flips.push({ label: String(flip.label).slice(0, 40), at: t });
         }
@@ -724,8 +725,14 @@ function createNotifier(deps) {
     // 전수 수집이 그제야 찾은 변화(server.js followLateChanges). 따라가기가 놓친 것이다.
     if (observed.sweep) {
       const late = (observed.late || []).filter((entry) => entry && entry.id);
+      const sweep = { at: t, late: late.length };
 
-      state.day.sweeps.push({ at: t, late: late.length });
+      // 견줄 값을 읽지 못한 서점이 있었다. 이때는 "놓친 변화 없음"이라고 말할 수 없다.
+      if (observed.compared === false) {
+        sweep.unsure = true;
+      }
+
+      state.day.sweeps.push(sweep);
 
       for (const entry of late.slice(0, 60)) {
         state.day.late.push({
@@ -900,6 +907,11 @@ function createNotifier(deps) {
     // 6시간마다 전부 다시 받아 견준 결과. 따라가기가 제대로 돌면 여기서 새로 찾는 것이 없다.
     if (day.sweeps.length) {
       const lateCount = day.sweeps.reduce((sum, sweep) => sum + (Number(sweep.late) || 0), 0);
+      // 견줄 값을 다 읽지 못한 때. 그때는 놓친 것이 없었는지 알 수 없으므로 따로 적는다.
+      const unsure = day.sweeps.filter((sweep) => sweep.unsure).length;
+      const unsureNote = unsure
+        ? ` · 다만 그중 ${unsure}번은 견줄 값을 다 읽지 못해 일부 서점은 확인하지 못했습니다`
+        : "";
 
       if (lateCount) {
         const byGroup = new Map();
@@ -912,11 +924,15 @@ function createNotifier(deps) {
         const shown = [...byGroup.entries()].map(([name, count]) => `${escapeSlack(name)} ${count}개`);
 
         lines.push(
-          `• 전수 대조(6시간마다 전부 다시 받아 견줌): ${day.sweeps.length}번 — *그제야 찾은 변화 ${lateCount}개*(${shown.join(" · ")}). 이 목록들은 그때까지 화면이 서점보다 늦었습니다`
+          `• 전수 대조(6시간마다 전부 다시 받아 견줌): ${day.sweeps.length}번 — *그제야 찾은 변화 ${lateCount}개*(${shown.join(" · ")}). 이 목록들은 그때까지 화면이 서점보다 늦었습니다${unsureNote}`
+        );
+      } else if (unsure === day.sweeps.length) {
+        lines.push(
+          `• 전수 대조(6시간마다 전부 다시 받아 견줌): ${day.sweeps.length}번 — 견줄 값을 다 읽지 못해 놓친 변화가 없었는지 확인하지 못했습니다`
         );
       } else {
         lines.push(
-          `• 전수 대조(6시간마다 전부 다시 받아 견줌): ${day.sweeps.length}번 — 놓친 변화 없음`
+          `• 전수 대조(6시간마다 전부 다시 받아 견줌): ${day.sweeps.length}번 — 놓친 변화 없음${unsureNote}`
         );
       }
     }

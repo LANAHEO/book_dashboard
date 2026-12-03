@@ -4665,10 +4665,24 @@ const followMetaMemo = new Map();
 // 따라가다 실패한 목록을 다시 받을 시각.
 const followRetryAt = new Map();
 
+// 이 목록을 다시 받기까지 쉬는 시각. 덜 받아서 직전 목록을 붙들고 있으면(findHoldReason)
+// 그 만료가, 받다가 실패했으면 followRetryAt 이 그 시각이다.
+//
+// 요청 하나 동안만 서점을 맡는 프로세스(Vercel)도 이것만은 제 기억을 쓴다. 실패·보류는
+// 저장된 행을 건드리지 않아서 행만 보면 "방금 받다가 안 됐다"를 알 수 없고, 그러면 못 받는
+// 목록을 회차마다 다시 두드린다(알라딘 분야 목록 40개 × 2쪽을 5분마다, 길게는 3시간 반).
+// 기억이 묵었더라도 — 다른 인스턴스가 그사이 받았어도 — 늦추기만 하므로 해가 없다.
+function followWaitUntil(id) {
+  const cached = cache.get(id);
+  const heldUntil = cached && cached.payload && cached.payload.stale ? cached.expiresAt : 0;
+
+  return Math.max(Number.isFinite(heldUntil) ? heldUntil : 0, followRetryAt.get(id) || 0);
+}
+
 async function readFollowMeta(ids) {
   const meta = new Map();
-  // 요청 하나 동안만 서점을 맡은 프로세스(Vercel)는 메모리를 믿지 않는다. 같은 행을
-  // 다른 인스턴스가 그사이 새로 썼을 수 있다.
+  // 요청 하나 동안만 서점을 맡은 프로세스(Vercel)는 순위 값은 메모리를 믿지 않는다. 같은
+  // 행을 다른 인스턴스가 그사이 새로 썼을 수 있다.
   const scoped = Boolean(collectScope.getStore());
   const missing = [];
 
@@ -4676,12 +4690,9 @@ async function readFollowMeta(ids) {
     const cached = scoped ? null : cache.get(id);
 
     if (cached && cached.payload && cached.payload.checkedAt) {
-      // 덜 받아서 직전 목록을 붙들고 있으면(findHoldReason) 그 만료가 곧 다시 받을 시각이다.
-      const heldUntil = cached.payload.stale ? cached.expiresAt : 0;
-
-      meta.set(id, followMetaOf(cached.payload, Math.max(heldUntil, followRetryAt.get(id) || 0)));
+      meta.set(id, followMetaOf(cached.payload, followWaitUntil(id)));
     } else if (!scoped && followMetaMemo.has(id)) {
-      meta.set(id, { ...followMetaMemo.get(id), waitUntil: followRetryAt.get(id) || 0 });
+      meta.set(id, { ...followMetaMemo.get(id), waitUntil: followWaitUntil(id) });
     } else {
       missing.push(id);
     }
@@ -4691,12 +4702,26 @@ async function readFollowMeta(ids) {
     const rows = await readSourceMeta(missing);
 
     rows.forEach((value, id) => {
-      meta.set(id, { ...value, waitUntil: scoped ? 0 : followRetryAt.get(id) || 0 });
+      meta.set(id, { ...value, waitUntil: followWaitUntil(id) });
 
       if (!scoped) {
         followMetaMemo.set(id, value);
       }
     });
+  }
+
+  // 한 번도 저장된 적 없는 목록(받을 때마다 실패하는 목록)도 쉬는 시각은 지킨다. 행이
+  // 없다고 빈 채로 두면 "아직 안 받은 목록"으로 보여 회차마다 다시 받는다.
+  const now = Date.now();
+
+  for (const id of ids) {
+    if (!meta.has(id)) {
+      const waitUntil = followWaitUntil(id);
+
+      if (waitUntil > now) {
+        meta.set(id, followMetaOf({}, waitUntil));
+      }
+    }
   }
 
   return meta;
@@ -4915,6 +4940,15 @@ async function followStores(options = {}) {
     const before = meta.get(id) || null;
     const previous = scoped ? null : (cache.get(id) || {}).payload || null;
     const definition = sourceById.get(id);
+
+    // 요청 하나 동안만 서점을 맡는 프로세스는 들고 있던 사본을 버리고 저장된 행과 견준다
+    // (loadSource 는 메모리에 없으면 저장된 행을 직전 값으로 쓴다). 사본이 묵어 있으면 —
+    // 그사이 다른 인스턴스가 새 값을 받아 저장했으면 — 저장된 것과 똑같은 순위를 받고도
+    // "방금 바뀌었다"고 적는다. 기준 목록이 그러면 분야 목록 30여 개를 헛되이 다시 받는다.
+    if (scoped) {
+      cache.delete(id);
+    }
+
     const payload = await loadSource(id, { force: true });
     const ok = !payload.stale && !payload.error;
 
@@ -5341,7 +5375,8 @@ async function runCollection(options = {}) {
 
   let probe = null;
   let follow = null;
-  let late = [];
+  // 견줄 값을 읽지 못했으면 null 이다. "놓친 것이 없었다"([])와 다르다.
+  let late = null;
   let foreign = { changed: false, visible: false, changedIds: [] };
 
   try {
@@ -5357,10 +5392,9 @@ async function runCollection(options = {}) {
 
     await Promise.allSettled([refreshRealtimeSources(), refreshStandardSources()]);
 
-    if (before) {
-      const after = await readFollowMeta(followFixedIds()).catch(() => null);
-      late = after ? followLateChanges(before, after, startedAt) : [];
-    }
+    const after = before ? await readFollowMeta(followFixedIds()).catch(() => null) : null;
+
+    late = before && after ? followLateChanges(before, after, startedAt) : null;
   } else {
     // 바뀐 서점만 다시 가져온다. 세 곳은 순위를 갈아 끼우는 시각이 서로
     // 달라서(교보가 11:00 기준을 올린 순간에도 예스24는 09:00 기준이다),
@@ -5452,12 +5486,9 @@ async function runRowCollection(options = {}) {
       ownsStore(CATALOG_STORE_ID) ? loadPublisherCatalog({ force: true }) : null
     ]);
 
-    let late = [];
-
-    if (before) {
-      const after = await readFollowMeta(followFixedIds()).catch(() => null);
-      late = after ? followLateChanges(before, after, startedAt) : [];
-    }
+    const after = before ? await readFollowMeta(followFixedIds()).catch(() => null) : null;
+    // 견줄 값을 읽지 못했으면 null 이다. "놓친 것이 없었다"([])와 다르다.
+    const late = before && after ? followLateChanges(before, after, startedAt) : null;
 
     return { ok: true, scope, late, elapsedMs: Date.now() - startedAt };
   }
@@ -5674,18 +5705,22 @@ async function handleRequest(request, response) {
       return;
     }
 
+    let unread = false;
     const lists = await Promise.all(
       ids.map(async (id) => {
         try {
           return await loadListForClient(id);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
+          unread = true;
           return { id, items: [], error: `목록을 불러오지 못했습니다. ${message}` };
         }
       })
     );
 
-    jsonResponse(response, 200, { lists }, LIST_CACHE_CONTROL);
+    // 저장소를 잠깐 못 읽어 빈 목록을 내보낼 때는 캐시에 얹지 않는다. 얹으면 그 빈 답이
+    // 1분 동안 모두에게 나간다.
+    jsonResponse(response, 200, { lists }, unread ? "no-store" : LIST_CACHE_CONTROL);
     return;
   }
 
