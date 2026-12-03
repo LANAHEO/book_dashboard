@@ -218,8 +218,20 @@ const STANDARD_LIMIT = 20;
 const RANK_LIMIT = 100;
 const HOST_CONCURRENCY = 4;
 // 예스24는 한 페이지에 24권, 알라딘은 50권만 내려준다.
+const YES24_PAGE_SIZE = 24;
 const YES24_PAGES_FOR_100 = 5;
 const ALADIN_PAGES_FOR_100 = 2;
+
+// 서점이 목록을 끝까지 내주지 않았을 때(joinYes24Pages, shouldHoldIncomplete) 직전에
+// 온전히 받은 목록을 붙들고 있는 시간과, 그동안 다시 받아 보는 간격.
+//
+// 간격: 붙든 목록은 스냅샷을 다시 만들 때마다 새로 받으려 든다. 예스24 일간은 목록이
+// 28개 × 5쪽이라, 간격이 없으면 서점이 순위를 올리는 두어 시간 동안 회차마다 140쪽을
+// 두드린다.
+// 한도: 서점이 정말로 그만큼만 내주게 바뀐 것이라면 언제까지나 옛 목록을 보여 줄 수는
+// 없다. 전수 수집 두 번(12시간)이 지나도 그대로면 받은 대로 싣는다.
+const INCOMPLETE_RETRY_MS = 20 * 60 * 1000;
+const INCOMPLETE_HOLD_LIMIT_MS = 12 * 60 * 60 * 1000;
 const PERIOD_LABELS = {
   realtime: "실시간",
   daily: "일간",
@@ -2259,7 +2271,10 @@ async function fetchYes24List(url, options = {}) {
 
   assertFirstPageParsed("예스24", url, perPage);
 
-  const items = dedupeByRank(perPage.flat().map(mapYes24Block).filter(Boolean)).slice(0, limit);
+  const joined = joinYes24Pages(
+    perPage.map((blocks) => blocks.map(mapYes24Block).filter(Boolean))
+  );
+  const items = dedupeByRank(joined.items).slice(0, limit);
   let sourceStamp = parseYes24Stamp(htmlPages[0]);
 
   // 주별 목록은 실시간·일별과 달리 "기준" 문구를 적지 않는다. 주 범위는 주 선택
@@ -2275,7 +2290,12 @@ async function fetchYes24List(url, options = {}) {
   return {
     items,
     sourceStamp,
-    warning: describeRankGap(items, perPage)
+    // 1쪽만 온 것(cut)은 그 자체로는 경고가 아니다 — 원래 24권뿐인 목록일 수 있다.
+    // 직전보다 줄었는지는 loadSource 가 견줘 보고 정한다(shouldHoldIncomplete).
+    warning:
+      describeRankGap(items, perPage) ||
+      (joined.incomplete && joined.incomplete.kind === "hole" ? joined.incomplete.message : ""),
+    incomplete: joined.incomplete
   };
 }
 
@@ -2295,6 +2315,101 @@ function isEmptyYes24List(html) {
   const inside = close === -1 ? rest : rest.slice(0, close);
 
   return !/<li[\s>]/i.test(inside);
+}
+
+// 쪽마다 받은 항목을 한 목록으로 잇는다. 앞쪽에서 이어지는 쪽만 붙이고, 그렇게 이은
+// 목록이 끊긴 것으로 보이면 incomplete 에 어떻게 끊겼는지를 적는다.
+//
+// 예스24는 "그 날짜의 그 쪽"에 내줄 것이 없으면 빈 쪽을 주지 않는다. 전날 목록의
+// 1쪽(1~24위)을 대신 준다. 2026-12-03 에 받아서 확인했다:
+//   - 인물 일간(45권)은 2쪽이 25~45위, 3·4쪽이 다시 1~24위였고, 그 24권은 전날
+//     (saleDts=2026-12-01) 인물 일간 1쪽과 순위·책이 24/24 같았다.
+//   - 아직 집계 전인 오늘 날짜를 saleDts 로 넣으면 어느 쪽을 물어도 어제 목록 1쪽이 왔다.
+// 이걸 모르고 받은 쪽을 전부 이어 붙였더니 두 가지가 틀렸다.
+//
+// 1) 100권이 안 되는 목록 뒤에 전날 1~24위가 덧붙었다. 인물 일간은 45권인데 69권으로
+//    저장돼 있었고, 뒤 24권은 순위가 1위부터 다시 시작했다. 그래서 순위가 앞쪽에서
+//    이어지지 않는 쪽은 목록의 끝으로 보고 버린다.
+//
+// 2) 새벽에 새 날짜 집계가 아직 없을 때는 모든 쪽이 전날 1쪽이라, 목록이 24위에서 끝난
+//    것으로 읽혔다. 매일 03시 전수 수집이 이 시간에 걸려(예스24 쪽은 늦어도 02:29 부터,
+//    04:56 에는 끝나 있었다) 일간 목록 28개가 24위까지만 저장됐고, 다음 전수 수집(대개
+//    09시)까지 25~100위 책이 "100위 밖"이었다가 NEW 를 달고 돌아왔다. 순위 이력으로 세어
+//    보니 2026-11-13 부터 12-03 까지 하루도 빠지지 않았다. 1위부터 시작하는 목록이라
+//    describeRankGap 은 아무 말도 하지 않았다 — "항목이 적은 성공"이었다.
+//
+// 2)는 정확히 24권인 목록과 생김새가 같다(1쪽이 꽉 차고 2쪽부터 이어지지 않는다).
+// 그래서 여기서는 그 사실만 적어 두고(cut), 직전보다 줄었을 때만 loadSource 가 직전
+// 목록을 붙든다. 48·72·96권에서 끝나는 것은 붙들지 않는다 — 그런 목록은 흔하다.
+//
+//   cut   1쪽은 꽉 찼는데 2쪽부터 이어지지 않았다.
+//   hole  가운데 쪽이 이어지지 않았는데 그 뒤 쪽은 이어졌다(한 쪽만 못 받았다).
+function joinYes24Pages(parsedPages) {
+  const items = [];
+  let reached = 0;
+  let lastPage = 0;
+  let lastSize = 0;
+  let gapPage = 0;
+  let hole = null;
+
+  parsedPages.forEach((page, index) => {
+    const continues = page.length > 0 && page.every((item) => item.rank > reached);
+
+    if (!continues) {
+      gapPage = gapPage || index + 1;
+      return;
+    }
+
+    if (gapPage && !hole) {
+      hole = { page: gapPage, after: reached };
+    }
+
+    items.push(...page);
+    reached = page.reduce((max, item) => Math.max(max, item.rank), reached);
+    lastPage = index + 1;
+    lastSize = page.length;
+  });
+
+  let incomplete = null;
+
+  if (hole) {
+    incomplete = {
+      kind: "hole",
+      message: `예스24 ${hole.page}쪽을 받지 못해 ${hole.after}위 다음 순위가 빠졌습니다.`
+    };
+  } else if (parsedPages.length > 1 && lastPage === 1 && lastSize >= YES24_PAGE_SIZE) {
+    incomplete = {
+      kind: "cut",
+      message: `예스24가 1쪽(${reached}위까지)만 내줬습니다.`
+    };
+  }
+
+  return { items, incomplete };
+}
+
+// 방금 받은 목록이 끊긴 것으로 보이고 직전보다 줄었으면, 직전 목록을 붙들고 있는다.
+//
+// 붙들지 않는 경우:
+// - 직전 값이 없다. 견줄 것이 없으니 받은 만큼이라도 싣는다.
+// - 줄지 않았다. 서점 목록이 원래 그만큼인 것이다.
+// - 온전히 받은 지 INCOMPLETE_HOLD_LIMIT_MS 가 넘었다. 일시적인 것이 아니다 — 작은
+//   분야가 정말로 24권이 된 날이 여기에 해당한다.
+//   (붙드는 동안 checkedAt 을 건드리지 않으므로 이 값이 "마지막으로 온전히 받은 시각"이다.
+//   프로세스가 새로 떠도 저장된 행에서 그대로 읽힌다.)
+function shouldHoldIncomplete(result, previous, nowMs) {
+  const incomplete = result && result.incomplete;
+
+  if (!incomplete || !previous || !Array.isArray(previous.items)) {
+    return false;
+  }
+
+  if (previous.items.length <= (result.items || []).length) {
+    return false;
+  }
+
+  const lastComplete = Date.parse(previous.checkedAt || "");
+
+  return Number.isFinite(lastComplete) && nowMs - lastComplete <= INCOMPLETE_HOLD_LIMIT_MS;
 }
 
 // 예스24는 순위 기준을 페이지에 직접 적는다. 실시간은 "2026.08.12 11:00 기준",
@@ -3286,8 +3401,34 @@ async function loadSource(id, options = {}) {
 
   try {
     const result = await definition.load();
-    noteFetch(definition, fetchStartedAt, "ok", { items: (result.items || []).length });
     const previous = cached ? cached.payload : persisted ? persisted.payload : null;
+
+    // 서점이 목록을 끝까지 내주지 않았다. 받은 만큼만 실으면 그 아래 순위의 책이
+    // 다음 전수 수집까지 "100위 밖"이 되므로, 직전에 온전히 받은 목록을 그대로 둔다.
+    // 실패가 아니라 "서점이 아직 덜 올렸다"이다 — 저장된 행은 건드리지 않고(그래야
+    // 마지막으로 온전히 받은 시각이 남는다), 잠시 뒤에 다시 받는다.
+    if (shouldHoldIncomplete(result, previous, now)) {
+      const retryAt = now + INCOMPLETE_RETRY_MS;
+      const held = {
+        ...previous,
+        warning: `${result.incomplete.message} 온전히 받을 때까지 직전 목록을 보여 줍니다.`,
+        stale: true,
+        nextRefreshAt: new Date(retryAt).toISOString()
+      };
+
+      noteFetch(definition, fetchStartedAt, "held", {
+        items: (result.items || []).length,
+        held: result.incomplete.message
+      });
+      cache.set(id, { payload: held, expiresAt: retryAt });
+
+      return {
+        ...held,
+        cacheState: "held"
+      };
+    }
+
+    noteFetch(definition, fetchStartedAt, "ok", { items: (result.items || []).length });
     const payload = buildPayload(definition, result, { previous });
     cache.set(id, {
       payload,
