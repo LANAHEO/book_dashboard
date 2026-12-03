@@ -16,6 +16,7 @@
 //   node scripts/check-ranks.js                        # 배포된 대시보드를 본다
 //   node scripts/check-ranks.js --base http://localhost:3000
 //   node scripts/check-ranks.js --books 8              # 확인할 도서 수
+//   node scripts/check-ranks.js --report out.json      # 결과를 파일로도 남긴다(수집기의 슬랙 알림용)
 // 종료 코드:
 //   0  고정 목록이 서점과 일치하고, 데이터도 제 주기 안이다
 //   1  방금 가져온 값인데도 서점과 어긋난다 — 버그다. 수집을 멈춰야 한다
@@ -43,6 +44,23 @@ const BASE = String(arg("--base", process.env.DASHBOARD_BASE_URL || DEFAULT_BASE
   ""
 );
 const BOOK_LIMIT = Number(arg("--books", 6));
+
+// 수집기가 이 검사를 돌리고 결과를 슬랙에 옮겨 적는다(scripts/notifier.js). 화면에 찍는
+// 글을 다시 읽어 내게 하지 않으려고, 같은 내용을 숫자와 줄 그대로 파일에 남긴다.
+// 판정(종료 코드)은 이 파일과 무관하게 그대로다.
+const REPORT_FILE = arg("--report", "");
+
+function finish(code, report) {
+  if (REPORT_FILE) {
+    try {
+      require("node:fs").writeFileSync(REPORT_FILE, JSON.stringify({ code, ...report }));
+    } catch (error) {
+      console.error(`결과 파일을 쓰지 못했습니다: ${error.message}`);
+    }
+  }
+
+  process.exit(code);
+}
 
 // 어긋난 순위를 "버그"로 부를 수 있는 우리 값의 나이 한계.
 //
@@ -315,6 +333,9 @@ async function storeRanks(list, options = {}) {
   const cycle = (payload.collectIntervals && payload.collectIntervals.realtimeMinutes) || 5;
   const grace = Math.max(cycle * 4, 30);
   const lagProblems = [];
+  // 같은 것을 알림이 읽기 좋게: 서점 이름으로, 몇 분 묵었고 몇 분 늦었는지, 그리고
+  // 그 목록에 이미 "이전 값" 표시가 붙어 있는지(붙어 있으면 다른 알림이 맡는다).
+  const lagGroups = [];
 
   console.log(`우리 데이터가 얼마나 묵었나 (갱신 예정 시각 + 유예 ${grace}분을 넘기면 멈춘 것으로 본다)`);
   for (const store of payload.storeStatus || []) {
@@ -338,6 +359,12 @@ async function storeRanks(list, options = {}) {
       } else {
         console.log(`  묵음   ${where.padEnd(18)} ${age}분 전 — 예정보다 ${over}분 늦음${basis}`);
         lagProblems.push(`${where} ${age}분 전 (예정보다 ${over}분 늦음)`);
+        lagGroups.push({
+          where: `${store.storeName || store.storeId} ${group.label}`,
+          age,
+          over,
+          stale: Boolean(group.stale)
+        });
       }
     }
   }
@@ -361,26 +388,38 @@ async function storeRanks(list, options = {}) {
     if (realtimeDrift.length > 5) console.log(`  … ${realtimeDrift.length - 5}건 더`);
   }
 
+  const report = {
+    generatedAt: stamp,
+    fixedOk,
+    fixedProblems,
+    staleDrift,
+    realtimeDrift: realtimeDrift.length,
+    skipped,
+    unreachable,
+    lag: lagGroups
+  };
+
   if (fixedProblems.length) {
     console.log("\n고정 목록 불일치 — 이건 버그다:");
     fixedProblems.forEach((n) => console.log(`  ${n}`));
-    process.exit(1);
+    finish(1, report);
   }
 
   if (staleDrift.length) {
     console.log("\n묵은 값과 어긋난다 — 다음 수집에서 맞춰질 값이다 (경고, 수집은 계속한다):");
     staleDrift.forEach((n) => console.log(`  ${n}`));
-    process.exit(3);
+    finish(3, report);
   }
 
   if (lagProblems.length) {
     console.log("\n데이터가 묵었다 — 값은 맞지만 수집이 늦다 (경고, 수집은 계속한다):");
     lagProblems.forEach((n) => console.log(`  ${n}`));
-    process.exit(3);
+    finish(3, report);
   }
 
   console.log("\n고정 목록은 서점과 일치하고, 데이터도 제 주기 안이다.");
+  finish(0, report);
 })().catch((error) => {
   console.error("검사 자체가 실패했습니다:", error);
-  process.exit(2);
+  finish(2, { error: String((error && error.message) || error) });
 });

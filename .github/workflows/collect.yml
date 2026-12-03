@@ -97,6 +97,11 @@ jobs:
           COLLECT_SECRET: ${{ secrets.COLLECT_SECRET }}
           # 배포 주소. 위 알라딘 요청과 순위 대조 검사가 쓴다.
           BASE_URL: ${{ vars.DASHBOARD_BASE_URL }}
+          # 오류와 하루 요약을 보낼 슬랙 주소(scripts/notifier.js). 비어 있으면 알림만 꺼지고
+          # 수집은 그대로 돈다. 이 리포는 공개라 주소는 반드시 시크릿으로만 둔다.
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          # 하루 요약을 보낼 한국 시각. "09:10" 또는 "09:10,18:00". 비우면 09:10.
+          SLACK_REPORT_AT: ${{ vars.SLACK_REPORT_AT }}
           FIRST_SCOPE: ${{ github.event_name == 'workflow_dispatch' && inputs.scope || (github.event.schedule == '20 */6 * * *' && 'all' || 'realtime') }}
           RUN_MINUTES: ${{ inputs.minutes }}
         run: |
@@ -129,6 +134,7 @@ jobs:
           # Supabase 에서 목록 전체를 다시 읽지 않는다(scripts/collector.js 맨 위).
           # 마감 전에 죽으면 다시 띄운다 — 마감까지 수집이 비지 않게. 정상 마감은 0 이다.
           scope="$FIRST_SCOPE"
+          crashes=0
           while [ "$(date +%s)" -lt "$DEADLINE" ]; do
             node scripts/collector.js --until "$DEADLINE" --first-scope "$scope" --problems "$PROBLEMS"
             code=$?
@@ -136,6 +142,15 @@ jobs:
 
             echo "수집기가 ${code}(으)로 끝났다. 30초 뒤 다시 띄운다." >&2
             echo "수집기가 마감 전에 ${code}(으)로 죽은 적이 있다." >> "$PROBLEMS"
+
+            # 슬랙에도 알린다. 수집기 안의 알림은 수집기가 죽으면 같이 죽으므로 여기서 보낸다.
+            # 연달아 죽으면 30초마다 글이 가므로 첫 번째와 그 뒤 스무 번째마다만 보낸다.
+            # 못 보내도 순환은 그대로 간다(slack.js 는 늘 0 으로 끝나고, 10초 안에 포기한다).
+            crashes=$(( crashes + 1 ))
+            if [ "$crashes" -eq 1 ] || [ $(( crashes % 20 )) -eq 0 ]; then
+              node scripts/slack.js "🚨 *도서 순위 수집기가 꺼져서 다시 켭니다* — 종료 코드 ${code}, 이번 실행에서 ${crashes}번째입니다. 30초 뒤 이어서 수집합니다. <${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}|수집 기록 보기>" || true
+            fi
+
             scope="realtime"
             sleep 30
           done
