@@ -106,6 +106,7 @@ const STORE_LABEL = { kyobo: "교보", yes24: "예스24", aladin: "알라딘" };
 // 이 회차에 서점에서 받은 목록과 Supabase 쓰기를 줄여 찍는다(server.js takeRoundStats).
 //   서점  교보 3/3 · 예스24 2/2 · 알라딘 1/1        받은 목록/시도한 목록
 //   저장  source_snapshots 3 · rank_history 1      (dry-run 이면 "건너뜀")
+//   보류  [예스24] 일별 베스트셀러 외 27개 — 예스24가 1쪽(24위까지)만 내줬습니다. …
 //   ✖ 실패 [교보] kyobo-realtime (교보 실시간) 4.1초 — HTTP 503 … · 대신 쓴 값: 메모리 값
 function logRoundStats(stats) {
   const byStore = new Map();
@@ -138,7 +139,25 @@ function logRoundStats(stats) {
     console.log(`    저장  ${text}${dry ? "  (dry-run)" : ""}`);
   }
 
-  const failed = stats.fetched.filter((entry) => !entry.ok);
+  // 서점이 목록을 끝까지 내주지 않아 직전 목록을 붙든 경우(server.js shouldHoldIncomplete).
+  // 예스24 일간이 새벽마다 이렇다 — 28개가 한꺼번에 걸리므로 목록마다 한 줄씩 찍지 않고
+  // 이유별로 묶는다. 실패가 아니라서 실패 수에도 넣지 않는다.
+  const held = stats.fetched.filter((entry) => entry.held);
+  const heldByReason = new Map();
+  for (const entry of held) {
+    const group = heldByReason.get(entry.held) || [];
+    group.push(entry);
+    heldByReason.set(entry.held, group);
+  }
+  for (const [reason, group] of heldByReason) {
+    const first = group[0];
+    const others = group.length > 1 ? ` 외 ${group.length - 1}개` : "";
+    console.log(
+      `    보류  [${STORE_LABEL[first.storeId] || first.storeId}] ${first.name}${others} — ${reason} 직전 목록을 유지하고 잠시 뒤 다시 받는다`
+    );
+  }
+
+  const failed = stats.fetched.filter((entry) => !entry.ok && !entry.held);
   for (const entry of failed) {
     console.log(
       `    ✖ 실패 [${STORE_LABEL[entry.storeId] || entry.storeId}] ${entry.id} (${entry.name}) ${(entry.ms / 1000).toFixed(1)}초 — ${entry.error} · 대신 쓴 값: ${entry.fallback}`

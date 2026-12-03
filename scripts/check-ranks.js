@@ -101,11 +101,15 @@ function ranksOnPage(storeId, html) {
 }
 
 // 서점 페이지에서 그 책을 찾아 우리 값과 맞춰 본다. 맞으면 빈 문자열,
-// 어긋나면 어떻게 어긋났는지를 돌려준다.
-function compare(onPage, item) {
+// 어긋나면 어떻게 어긋났는지를 돌려준다. 서점이 그 순위가 있는 쪽을 내주지 않아
+// 확인할 수 없으면 null 이다(아래 cutShort).
+function compare(onPage, item, reached) {
   const hit = onPage.find((x) => norm(x.title) === norm(item.title));
 
-  if (!hit) return `화면 ${item.rank}위인데 서점 페이지에 없음`;
+  if (!hit) {
+    if (reached && Number(item.rank) > reached) return null;
+    return `화면 ${item.rank}위인데 서점 페이지에 없음`;
+  }
   if (hit.rank === Number(item.rank)) return "";
 
   return `화면 ${item.rank}위 / 서점 ${hit.rank}위`;
@@ -113,9 +117,24 @@ function compare(onPage, item) {
 
 const pageCache = new Map();
 
+// 서점이 1쪽만 내준 목록과, 그때 받은 마지막 순위.
+//
+// 예스24는 그 날짜의 그 쪽에 내줄 것이 없으면 전날 목록의 1쪽(1~24위)을 대신 준다
+// (server.js joinYes24Pages). 그래서 앞쪽에서 순위가 이어지지 않는 쪽은 목록의 끝이다 —
+// 붙이면 전날 순위가 섞여 엉뚱한 불일치가 나온다.
+//
+// 다만 1쪽이 꽉 찼는데 2쪽부터 이어지지 않으면 목록이 24권에서 끝난 것인지, 새 날짜
+// 집계가 아직 없어 전부 전날 1쪽이 온 것인지 알 수 없다. 새벽마다 뒤쪽이 그렇고,
+// 수집기는 그동안 직전에 온전히 받은 목록을 붙들고 있다. 그때 25위 아래 책은 화면에는
+// 있는데 서점 페이지에서는 찾을 수 없다. 우리 값이 틀린 것이 아니라 지금은 견줄 수 없는
+// 것이라, 그 순위 아래는 확인 못 함으로 센다.
+const cutShort = new Map();
+const PAGE_SIZE = { aladin: 50, yes24: 24 };
+
 async function storeRanks(list, options = {}) {
   if (!options.fresh && pageCache.has(list.id)) return pageCache.get(list.id);
 
+  cutShort.delete(list.id);
   const items = [];
   // 알라딘 50/쪽, 예스24 24/쪽. 100위까지 덮으려면 그만큼 넘긴다.
   const pages = list.storeId === "aladin" ? 2 : 5;
@@ -130,7 +149,18 @@ async function storeRanks(list, options = {}) {
     }
 
     try {
-      items.push(...ranksOnPage(list.storeId, await getText(url.toString())));
+      const pageItems = ranksOnPage(list.storeId, await getText(url.toString()));
+      const reached = items.reduce((max, x) => Math.max(max, x.rank), 0);
+
+      // 이 쪽이 앞쪽에서 이어지지 않는다 — 목록은 앞쪽에서 끝났다.
+      if (page > 1 && pageItems.length && pageItems.every((x) => x.rank <= reached)) {
+        if (page === 2 && items.length >= PAGE_SIZE[list.storeId]) {
+          cutShort.set(list.id, reached);
+        }
+        break;
+      }
+
+      items.push(...pageItems);
     } catch (error) {
       // 한 쪽이 실패해도 나머지로 확인한다. 서점이 잠깐 흔들린 것과
       // 우리 값이 틀린 것은 다른 문제다.
@@ -164,6 +194,8 @@ async function storeRanks(list, options = {}) {
   const refetched = new Set();
   let fixedOk = 0;
   let skipped = 0;
+  // 서점이 목록을 끝까지 내주지 않아 견줄 수 없었던 건(cutShort).
+  let unreachable = 0;
 
   for (const book of (payload.focusBooks || []).slice(0, BOOK_LIMIT)) {
     for (const item of book.appearances || []) {
@@ -179,8 +211,13 @@ async function storeRanks(list, options = {}) {
         continue;
       }
 
-      const verdict = compare(onPage, item);
+      const verdict = compare(onPage, item, cutShort.get(list.id));
       const where = `${book.title} · ${item.storeName} · ${item.listName}`;
+
+      if (verdict === null) {
+        unreachable++;
+        continue;
+      }
 
       if (!verdict) {
         if (!item.realtime) fixedOk++;
@@ -219,7 +256,13 @@ async function storeRanks(list, options = {}) {
       continue;
     }
 
-    const verdict = compare(onPage, s.item);
+    const verdict = compare(onPage, s.item, cutShort.get(s.list.id));
+
+    if (verdict === null) {
+      console.log(`  ? ${s.where} — 재확인 때 서점이 그 순위가 있는 쪽을 내주지 않아 판정 보류`);
+      unreachable++;
+      continue;
+    }
 
     if (!verdict) {
       console.log(`  ~ ${s.where} — 처음엔 어긋났으나 재확인에서 일치 (서점 일시 응답)`);
@@ -304,6 +347,13 @@ async function storeRanks(list, options = {}) {
   console.log(`묵은 값과의 차이 ${staleDrift.length}건 (${FRESH_LIMIT_MINUTES}분 넘은 우리 값)`);
   console.log(`실시간 시차 ${realtimeDrift.length}건 (서점이 계속 바꾸는 값이라 정상)`);
   console.log(`확인 못 함 ${skipped}건 (교보는 목록을 HTML로 주지 않음)`);
+  if (unreachable) {
+    console.log(
+      `서점이 1쪽만 내줘 그 아래 순위는 확인 못 함 ${unreachable}건 (${[...cutShort]
+        .map(([id, reached]) => `${id} ${reached}위까지`)
+        .join(", ")})`
+    );
+  }
 
   if (realtimeDrift.length) {
     console.log("\n실시간 시차 (참고):");
