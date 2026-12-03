@@ -24,6 +24,9 @@
 //   - 화면 응답 없음   /api/dashboard/meta 가 연달아 2번 안 열림.
 //   - 순위 불일치      check-ranks.js 가 1 로 끝남(방금 받은 값이 서점과 다름).
 //   - 수집 지연        check-ranks.js 가 본 묵은 목록이 2시간 넘게, 두 검사 연속.
+//   - 서점보다 늦음    check-ranks.js 가 같은 책·같은 목록의 순위를 두 검사 연속(한 시간 넘게)
+//                       "우리 값이 묵어서 다르다"고 봄. 서점이 바꾼 것을 5분마다 따라가므로
+//                       (server.js followStores) 한 번은 막 바뀐 순간일 수 있어도 두 번은 놓친 것이다.
 //   - 장시간 보류      서점이 목록을 끝까지 안 내줘 직전 값을 붙든 지 3시간
 //                       (server.js findHoldReason — 새벽 예스24 일간은 매일 두 시간쯤
 //                       이렇고, 그건 정상이라 알리지 않는다).
@@ -95,6 +98,8 @@ function newState() {
     siteError: "",
     saveFailed: 0,
     lagDetail: [],
+    // 순위 대조에서 "우리 값이 묵어서 다르다"고 나온 자리. 책·목록 → { count, line }
+    drift: {},
     rank: null,
     lastReportSlot: "",
     // 지금 도는 수집기가 쓰는 요약 시각. 알림에는 쓰지 않는다 — 시각을 바꾼 뒤 수집기가
@@ -121,8 +126,14 @@ function newDay() {
     failed: [],
     // 눈에 띄게 줄어든 채 받아들여진 고정 목록. { storeId, name, before, items, at }
     shrunk: [],
-    // 순위 대조 검사. { at, status, ok, bad }
-    checks: []
+    // 순위 대조 검사. { at, status, ok, bad, drift }
+    checks: [],
+    // 서점이 일간·주간·월간 순위를 새로 올린 것을 알아챈 때. { label, at }
+    flips: [],
+    // 전수 수집(6시간마다 전부 다시 받아 견줌). { at, late } — late 는 그제야 찾은 변화 수.
+    sweeps: [],
+    // 전수 수집이 그제야 찾은 변화. { storeId, name, group, at }
+    late: []
   };
 }
 
@@ -141,7 +152,10 @@ function mergeDay(loaded) {
     held: list(loaded.held),
     failed: list(loaded.failed),
     shrunk: list(loaded.shrunk),
-    checks: list(loaded.checks)
+    checks: list(loaded.checks),
+    flips: list(loaded.flips),
+    sweeps: list(loaded.sweeps),
+    late: list(loaded.late)
   };
 }
 
@@ -191,6 +205,7 @@ function mergeState(loaded) {
     sent: Array.isArray(loaded.sent) ? loaded.sent : [],
     unsentResolved: Array.isArray(loaded.unsentResolved) ? loaded.unsentResolved : [],
     lagDetail: Array.isArray(loaded.lagDetail) ? loaded.lagDetail : [],
+    drift: loaded.drift && typeof loaded.drift === "object" ? { ...loaded.drift } : {},
     day: mergeDay(loaded.day)
   };
 }
@@ -339,6 +354,9 @@ function createNotifier(deps) {
     day.failed = day.failed.filter((entry) => recent(entry.to)).slice(-DAY_LOG_LIMIT);
     day.shrunk = day.shrunk.filter((entry) => recent(entry.at)).slice(-DAY_LOG_LIMIT);
     day.checks = day.checks.filter((entry) => recent(entry.at)).slice(-DAY_LOG_LIMIT);
+    day.flips = day.flips.filter((entry) => recent(entry.at)).slice(-DAY_LOG_LIMIT);
+    day.sweeps = day.sweeps.filter((entry) => recent(entry.at)).slice(-DAY_LOG_LIMIT);
+    day.late = day.late.filter((entry) => recent(entry.at)).slice(-DAY_LOG_LIMIT);
   }
 
   async function safely(what, fn) {
@@ -693,6 +711,31 @@ function createNotifier(deps) {
         ? { streak: 0, line: "" }
         : { streak: (current.streak || 0) + 1, line: String(remote.line || "").slice(0, 200) };
     }
+
+    // 서점이 일간·주간·월간을 새로 올린 것을 알아챈 때(server.js followStores).
+    for (const follow of observed.follow || []) {
+      for (const flip of (follow && follow.flips) || []) {
+        if (flip && flip.label) {
+          state.day.flips.push({ label: String(flip.label).slice(0, 40), at: t });
+        }
+      }
+    }
+
+    // 전수 수집이 그제야 찾은 변화(server.js followLateChanges). 따라가기가 놓친 것이다.
+    if (observed.sweep) {
+      const late = (observed.late || []).filter((entry) => entry && entry.id);
+
+      state.day.sweeps.push({ at: t, late: late.length });
+
+      for (const entry of late.slice(0, 60)) {
+        state.day.late.push({
+          storeId: entry.storeId,
+          name: String(entry.name || entry.id).slice(0, 60),
+          group: String(entry.group || "").slice(0, 40),
+          at: t
+        });
+      }
+    }
   }
 
   async function checkSite() {
@@ -802,10 +845,14 @@ function createNotifier(deps) {
 
     if (day.checks.length) {
       const bad = day.checks.filter((check) => check.status === 1).length;
-      const late = day.checks.filter((check) => check.status === 3).length;
+      // 3 은 두 가지다. 견준 순위가 서점보다 늦었던 것(drift)과, 견준 순위는 맞는데 어떤
+      // 목록이 예정 시각을 넘겨 안 들어온 것. 앞의 것만 "화면이 서점과 달랐다"이다.
+      const behind = day.checks.filter((check) => check.status === 3 && check.drift > 0).length;
+      const late = day.checks.filter((check) => check.status === 3 && !(check.drift > 0)).length;
       const broken = day.checks.filter((check) => ![0, 1, 3].includes(check.status)).length;
       const notes = [
         bad ? `*불일치 ${bad}번*` : "불일치 없음",
+        behind ? `검사 순간 화면이 서점보다 늦었던 때 ${behind}번` : "",
         late ? `일부 목록이 다음 수집을 기다리던 때 ${late}번` : "",
         broken ? `검사를 못 돌린 때 ${broken}번` : ""
       ].filter(Boolean);
@@ -822,6 +869,56 @@ function createNotifier(deps) {
       );
     } else {
       lines.push(rankSummary(t));
+    }
+
+    // 서점이 새 순위를 올린 것을 알아챈 때. 같은 목록이 하루에 여러 번 바뀌면 횟수와 마지막 시각.
+    if (day.flips.length) {
+      const byLabel = new Map();
+
+      for (const flip of day.flips) {
+        const entry = byLabel.get(flip.label) || { count: 0, at: 0 };
+        entry.count += 1;
+        entry.at = Math.max(entry.at, flip.at);
+        byLabel.set(flip.label, entry);
+      }
+
+      const shown = [...byLabel.entries()]
+        .sort((a, b) => a[1].at - b[1].at)
+        .map(([name, entry]) =>
+          entry.count > 1
+            ? `${escapeSlack(name)} ${entry.count}번(마지막 ${when(entry.at, t)})`
+            : `${escapeSlack(name)} ${when(entry.at, t)}`
+        );
+
+      lines.push(
+        `• 서점 따라가기: 서점이 일간·주간 순위를 새로 올린 것을 ${day.flips.length}번 알아채 그 회차에 반영했습니다 — ${shown.slice(-8).join(" · ")}`
+      );
+    } else if (day.sweeps.length || whole) {
+      lines.push("• 서점 따라가기: 이 기간에 서점이 일간·주간 순위를 새로 올린 것을 보지 못했습니다");
+    }
+
+    // 6시간마다 전부 다시 받아 견준 결과. 따라가기가 제대로 돌면 여기서 새로 찾는 것이 없다.
+    if (day.sweeps.length) {
+      const lateCount = day.sweeps.reduce((sum, sweep) => sum + (Number(sweep.late) || 0), 0);
+
+      if (lateCount) {
+        const byGroup = new Map();
+
+        for (const entry of day.late) {
+          const key = entry.group || storeLabel(entry.storeId);
+          byGroup.set(key, (byGroup.get(key) || 0) + 1);
+        }
+
+        const shown = [...byGroup.entries()].map(([name, count]) => `${escapeSlack(name)} ${count}개`);
+
+        lines.push(
+          `• 전수 대조(6시간마다 전부 다시 받아 견줌): ${day.sweeps.length}번 — *그제야 찾은 변화 ${lateCount}개*(${shown.join(" · ")}). 이 목록들은 그때까지 화면이 서점보다 늦었습니다`
+        );
+      } else {
+        lines.push(
+          `• 전수 대조(6시간마다 전부 다시 받아 견줌): ${day.sweeps.length}번 — 놓친 변화 없음`
+        );
+      }
     }
 
     const heldGroups = clusterByStore(day.held);
@@ -1026,13 +1123,39 @@ function createNotifier(deps) {
         const mismatches = report && Array.isArray(report.fixedProblems) ? report.fixedProblems : [];
         const active = new Map();
 
+        // "우리 값이 묵어서 다르다"고 나온 줄. 줄 끝의 "(우리 값 N분 전)"은 검사마다 달라지므로
+        // " → " 앞(책 · 서점 · 목록)으로 같은 자리인지 가린다.
+        //
+        // 서점이 목록을 덜 내줘 직전 값을 붙들고 있는 목록(held)은 뺀다. 그 목록이 서점과
+        // 다른 것은 알고 그러는 것이고, 오래가면 "장시간 보류"가 알린다.
+        const drifted = (
+          report && Array.isArray(report.staleDriftDetail)
+            ? report.staleDriftDetail.filter((entry) => entry && !entry.held).map((entry) => entry.line)
+            : report && Array.isArray(report.staleDrift)
+              ? report.staleDrift
+              : []
+        ).map(String);
+        const driftNow = {};
+
+        for (const line of drifted) {
+          const where = line.split(" → ")[0].slice(0, 120);
+          const before = state.drift[where];
+
+          driftNow[where] = { count: before ? before.count + 1 : 1, line: line.slice(0, 200) };
+        }
+
+        // 검사를 끝까지 못 돌린 때(report 없음)는 지난 기록을 그대로 둔다.
+        if (report) {
+          state.drift = driftNow;
+        }
+
         state.rank = {
           status: check.status,
           at: t,
           ok: report && Number.isFinite(report.fixedOk) ? report.fixedOk : null,
           bad: report ? mismatches.length : null
         };
-        state.day.checks.push({ ...state.rank });
+        state.day.checks.push({ ...state.rank, drift: drifted.length });
 
         if (check.status === 1) {
           const shown = mismatches.slice(0, 5).map((line) => escapeSlack(line));
@@ -1071,7 +1194,20 @@ function createNotifier(deps) {
           });
         }
 
-        await settle((key) => key === "rank" || key === "lag", active, t);
+        const stuck = Object.values(state.drift).filter((entry) => entry.count >= REPEAT);
+
+        if (stuck.length) {
+          const shown = stuck.slice(0, 5).map((entry) => escapeSlack(entry.line));
+          const more = stuck.length > 5 ? `\n   … ${stuck.length - 5}건 더` : "";
+
+          active.set("drift", {
+            name: "화면 순위가 서점보다 한 시간 넘게 늦음",
+            detail: shown.join("\n   ") + more,
+            hint: "서점이 바꾼 순위를 두 검사 연속 따라가지 못했습니다. 수집은 돌고 있으므로 따라가는 규칙을 손봐야 하는 경우입니다."
+          });
+        }
+
+        await settle((key) => key === "rank" || key === "lag" || key === "drift", active, t);
         await persist();
       });
     }

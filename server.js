@@ -84,6 +84,9 @@ const DASHBOARD_SNAPSHOT_ID = "latest";
 // (평소 확인 0.03초, 순위가 바뀐 회차 0.9초, 6시간마다 전수 5.5초 — 알라딘 실시간은
 // 한 시간에 한 번쯤 바뀐다) 무료 한도 안에서 Vercel 에 맡길 수 있다. PC 로컬 서버는
 // 이제 COLLECT_STORES=none 으로 보기만 한다.
+// 2026-12-03 부터는 회차마다 알라딘 일간·주간의 첫 쪽도 보고 상상스퀘어 책이 있는 목록을
+// 돌아가며 다시 받는다(followStores). 한 쪽을 읽어 순위로 바꾸는 CPU 는 2.3ms 라, 하루
+// 1,500쪽쯤 늘어도 한 달 몇 분이다.
 //
 // 스냅샷을 쓰는 곳은 하나여야 한다. 둘이 쓰면 순위 이력이 몇 분 간격으로 두 번
 // 남아 ▲▼ 의 비교 기준이 "방금"으로 당겨진다. 맡지 않은 서점의 값은 그 서점을
@@ -2281,6 +2284,11 @@ async function fetchYes24List(url, options = {}) {
     });
   }
 
+  // 일별 목록은 "기준" 문구 대신 날짜 선택 상자에 그 목록의 날짜가 있다.
+  if (!sourceStamp && url.includes(YES24_PERIOD_PATHS.daily)) {
+    sourceStamp = parseYes24DayStamp(htmlPages[0]);
+  }
+
   return {
     items,
     sourceStamp,
@@ -2448,6 +2456,35 @@ function parseYes24Stamp(html) {
   }
 
   return "";
+}
+
+// 일별 목록이 어느 날짜의 집계인지. 페이지의 연·월·일 선택 상자에서 고른 값을 읽는다.
+//
+// 이 상자에는 집계가 끝난 날짜만 들어 있다. 2026-12-03 낮에 확인했다 — 기본 주소는
+// 12월 2일이 골라져 있었고, 아직 집계 전인 12월 3일을 saleDts 로 물어도 12월 2일이
+// 골라진 채 12월 2일 목록이 왔다(일 선택지는 2일·1일뿐). 그래서 이 값이 바뀌었다는
+// 것은 서점이 새 날짜 집계를 올렸다는 뜻이고, 분야 목록의 값이 종합 목록과 다르면
+// 그 분야는 아직 옛 날짜다(followDueReason).
+function parseYes24DayStamp(html) {
+  if (!html) {
+    return "";
+  }
+
+  const pick = (id) => {
+    const select = html.match(new RegExp(`<select id="${id}"[\\s\\S]*?</select>`));
+    const chosen = select ? select[0].match(/<option value="(\d+)"\s*selected/) : null;
+
+    return chosen ? chosen[1] : "";
+  };
+  const year = pick("scope_year");
+  const month = pick("scope_month");
+  const day = pick("scope_day");
+
+  if (!year || !month || !day) {
+    return "";
+  }
+
+  return `${year}.${month.padStart(2, "0")}.${day.padStart(2, "0")}`;
 }
 
 // 주별 목록의 주 선택 상자를 내려주는 AJAX 응답. option의 value가 주번호,
@@ -2970,6 +3007,44 @@ function sameRanking(previous, draft) {
   return Boolean(before) && before === rankingContentKey(draft);
 }
 
+// 이 목록에서 상상스퀘어 책이 어디에 있는지만 줄인 값. 목록 행에 같이 저장한다.
+//
+// 스냅샷(첫 화면 카드)에는 분야 목록의 항목이 실리지 않고 상상스퀘어 책의 순위만
+// 실린다. 그래서 분야 목록이 바뀌었어도 이 값이 그대로면 스냅샷을 다시 쓸 일이 없다
+// — 다시 쓰면 ▲▼ 의 비교 기준만 방금으로 당겨진다. 서점을 자주 따라가게 되면서
+// (followStores) 분야 목록이 바뀌는 회차가 많아져, 그때마다 스냅샷을 다시 쓰지 않으려고
+// 둔다. 어떤 책도 없으면 "-" 다("" 는 이 값을 모르는 옛 행과 구분이 안 된다).
+function focusKeyOf(items) {
+  const key = (items || [])
+    .filter((item) => isWatchedPublisher(item.publisher))
+    .map((item) => `${item.rank}:${item.title}`)
+    .join("|");
+
+  return key || "-";
+}
+
+// 목록의 첫 쪽(예스24 1~24위, 알라딘 1~50위)만 줄인 값. 목록 행에 같이 저장한다.
+//
+// 서점이 새 집계를 올렸는지는 첫 쪽 한 장만 받아 이 값과 견주면 안다(probeFixedSentinel).
+// 견줄 때마다 저장된 목록 전체(행 하나 50KB 안팎)를 읽지 않으려고 미리 줄여 둔다.
+// 교보는 API 한 번이 목록 전체라 첫 쪽을 따로 볼 일이 없다.
+const PROBE_RANKS = { yes24: YES24_PAGE_SIZE, aladin: 50 };
+
+function probeKeyOf(storeId, items) {
+  const upTo = PROBE_RANKS[storeId];
+
+  if (!upTo) {
+    return "";
+  }
+
+  const head = (items || [])
+    .filter((item) => item.rank <= upTo)
+    .map((item) => `${item.rank}:${item.title}`)
+    .join("|");
+
+  return crypto.createHash("sha1").update(head).digest("hex").slice(0, 16);
+}
+
 function buildPayload(definition, result, options = {}) {
   const now = new Date();
   const items = attachListUrls(definition, result.items);
@@ -3004,6 +3079,8 @@ function buildPayload(definition, result, options = {}) {
     sourceStamp: result.sourceStamp || "",
     cadence: getStoreCadence(definition.storeId, definition.period, definition.realtime),
     itemCount: items.length,
+    focusKey: focusKeyOf(items),
+    probeKey: probeKeyOf(definition.storeId, items),
     items,
     warning: options.warning || result.warning || "",
     error: options.error || "",
@@ -3166,18 +3243,43 @@ function buildFocusBooks(sections, catalog = []) {
 // 화면이 분야 하나를 열 때 쓰는 경로. 메모리 캐시 → 저장된 스냅샷 순으로 보고,
 // 둘 다 없을 때만 서점을 새로 긁는다. 서버리스는 요청마다 프로세스가 새로 뜨므로
 // 저장된 스냅샷을 먼저 보지 않으면 분야를 누를 때마다 서점을 다시 긁게 된다.
-async function loadListForClient(id) {
-  const cached = cache.get(id);
-  const now = Date.now();
+//
+// 이 프로세스가 직접 모으지 않는 서점의 목록은 메모리에 30초만 둔다. 예전에는 읽어 온
+// 행을 그 행의 유효기간(일간·주간 6시간, 실시간 60분)까지 메모리에 뒀다. 수집기가 그사이
+// 행을 새로 써도, 살아 있는 화면 서버(Vercel 인스턴스)는 옛 목록을 그대로 내줬다 —
+// 수집은 맞는데 분야 화면만 서점과 다른 경우가 이렇게 생긴다.
+const CLIENT_LIST_CACHE_MS = 30 * 1000;
+const clientLists = new Map();
 
-  if (cached && cached.expiresAt > now) {
-    return { ...cached.payload, cacheState: "hit" };
+async function loadListForClient(id) {
+  const definition = sourceById.get(id);
+  const now = Date.now();
+  const owned = Boolean(definition) && ownsStore(definition.storeId);
+
+  if (owned) {
+    // 직접 모으는 서점이면 메모리에 있는 것이 가장 새 값이다.
+    const cached = cache.get(id);
+
+    if (cached && cached.expiresAt > now) {
+      return { ...cached.payload, cacheState: "hit" };
+    }
+  } else {
+    const held = clientLists.get(id);
+
+    if (held && now - held.readAt < CLIENT_LIST_CACHE_MS) {
+      return { ...held.payload, cacheState: "hit" };
+    }
   }
 
   const persisted = await readPersistedSource(id);
 
   if (persisted) {
-    cache.set(id, persisted);
+    if (owned) {
+      cache.set(id, persisted);
+    } else {
+      clientLists.set(id, { payload: persisted.payload, readAt: now });
+    }
+
     return {
       ...persisted.payload,
       cacheState: persisted.expiresAt > now ? "persisted" : "persisted-stale"
@@ -3243,7 +3345,7 @@ async function readSourceVersions(ids) {
 
   if (getSupabaseConfig()) {
     const rows = await supabaseRequest(
-      `source_snapshots?select=id,updated_at,content:payload->>updatedAt,checked:payload->>checkedAt&id=in.(${ids
+      `source_snapshots?select=id,updated_at,content:payload->>updatedAt,checked:payload->>checkedAt,focus:payload->>focusKey&id=in.(${ids
         .map(encodeURIComponent)
         .join(",")})`
     );
@@ -3251,7 +3353,8 @@ async function readSourceVersions(ids) {
     (Array.isArray(rows) ? rows : []).forEach((row) => {
       versions.set(row.id, {
         content: row.content || row.updated_at || "",
-        checked: row.checked || ""
+        checked: row.checked || "",
+        focus: row.focus || ""
       });
     });
 
@@ -3268,7 +3371,8 @@ async function readSourceVersions(ids) {
         const payload = parsed.payload || {};
         versions.set(id, {
           content: payload.updatedAt || stat.mtime.toISOString(),
-          checked: payload.checkedAt || ""
+          checked: payload.checkedAt || "",
+          focus: payload.focusKey || ""
         });
       } catch (error) {
         // 행이 없다.
@@ -3281,6 +3385,9 @@ async function readSourceVersions(ids) {
 
 const knownForeignVersions = new Map();
 const knownForeignChecked = new Map();
+// 그 목록에서 상상스퀘어 책이 어디 있었는지(focusKeyOf). 분야 목록이 바뀌었어도 이 값이
+// 그대로면 첫 화면은 달라지지 않는다.
+const knownForeignFocus = new Map();
 let foreignSeeded = false;
 
 // 맡지 않은 서점의 값이 바뀌었는지 본다. 스냅샷을 만드는 수집기가 회차마다 부른다.
@@ -3301,7 +3408,7 @@ async function refreshForeignSources() {
   }
 
   if (!ids.length) {
-    return { changed: false, changedIds: [] };
+    return { changed: false, visible: false, changedIds: [] };
   }
 
   if (!foreignSeeded) {
@@ -3312,6 +3419,10 @@ async function refreshForeignSources() {
       (section.lists || []).forEach((list) => {
         if (!ownsStore(list.storeId) && list.updatedAt) {
           knownForeignVersions.set(list.id, list.updatedAt);
+
+          if (list.focusKey) {
+            knownForeignFocus.set(list.id, list.focusKey);
+          }
         }
       });
     });
@@ -3319,6 +3430,10 @@ async function refreshForeignSources() {
 
   const versions = await readSourceVersions(ids);
   const changedIds = [];
+  // 바뀐 것 가운데 첫 화면에 보이는 것이 있는가. 분야 목록은 상상스퀘어 책의 자리가
+  // 달라졌을 때만이다 — 알라딘 분야 실시간은 종합과 따로 자주 움직여서, 바뀔 때마다
+  // 스냅샷을 다시 쓰면 ▲▼ 의 비교 기준이 몇 분 전으로 계속 당겨진다.
+  let visible = false;
 
   ids.forEach((id) => {
     const entry = versions.get(id);
@@ -3337,7 +3452,25 @@ async function refreshForeignSources() {
         knownForeignChecked.set(id, entry.checked);
 
         if (id !== FOCUS_CATALOG_ID) {
-          cache.delete(id);
+          // 순위가 같으니 들고 있는 목록에 확인 시각만 고쳐 적는다. 예전에는 버리고 다음
+          // 스냅샷 때 행을 통째로(50KB 안팎) 다시 읽었는데, 알라딘 목록을 돌아가며 다시
+          // 보게 되면서(followRotation) 확인 시각만 바뀌는 행이 회차마다 여러 개 생긴다.
+          const held = cache.get(id);
+          const definition = sourceById.get(id);
+          const checkedMs = Date.parse(entry.checked);
+
+          if (held && held.payload && definition && Number.isFinite(checkedMs)) {
+            cache.set(id, {
+              ...held,
+              payload: {
+                ...held.payload,
+                checkedAt: entry.checked,
+                nextRefreshAt: new Date(nextRefreshFor(definition, checkedMs)).toISOString()
+              }
+            });
+          } else {
+            cache.delete(id);
+          }
         }
       }
 
@@ -3346,8 +3479,13 @@ async function refreshForeignSources() {
 
     const version = entry.content;
     const firstSeen = !knownForeignVersions.has(id);
+    const focusBefore = knownForeignFocus.get(id);
     knownForeignVersions.set(id, version);
     knownForeignChecked.set(id, entry.checked);
+
+    if (entry.focus) {
+      knownForeignFocus.set(id, entry.focus);
+    }
 
     // 들고 있던 값을 버려 다음 스냅샷이 새 행을 읽게 한다.
     if (id === FOCUS_CATALOG_ID) {
@@ -3360,10 +3498,23 @@ async function refreshForeignSources() {
     // 새로 떴으면 어차피 첫 스냅샷이 저장된 목록을 새로 읽는다.
     if (!firstSeen || id !== FOCUS_CATALOG_ID) {
       changedIds.push(id);
+
+      const definition = sourceById.get(id);
+
+      // 견줄 값을 모르면(이 값을 저장하기 전에 쓴 행, 처음 보는 목록) 보이는 것으로 친다.
+      if (
+        !definition ||
+        definition.group !== "category" ||
+        !entry.focus ||
+        !focusBefore ||
+        focusBefore !== entry.focus
+      ) {
+        visible = true;
+      }
     }
   });
 
-  return { changed: changedIds.length > 0, changedIds };
+  return { changed: changedIds.length > 0, visible, changedIds };
 }
 
 async function loadSource(id, options = {}) {
@@ -3511,7 +3662,7 @@ async function loadSource(id, options = {}) {
 
 // 화면 상단에 "우리 갱신 주기"만 적혀 있으면, 그 숫자가 순위의 집계 기준인지 우리가
 // 긁어온 시각인지 구분되지 않는다. 둘은 다른 값이다 — 교보 일간은 전일 판매를 집계하고
-// 우리는 6시간마다 그걸 가져온다. 그래서 서점·기간마다 세 가지를 따로 내려준다.
+// 우리는 서점이 그걸 새로 올렸는지 5분마다 본다. 그래서 서점·기간마다 세 가지를 따로 내려준다.
 //   collectedAt  우리가 서점에서 가져온 시각
 //   sourceStamp  서점이 스스로 밝힌 그 순위의 기준 시점
 //   cadence      서점이 무엇을 단위로 집계하는지
@@ -3623,6 +3774,9 @@ async function buildDashboard(forceIds = []) {
     // 실제로 그런 일이 있었다 — 배지가 "실시간 5분 / 일반 10분"으로 남아 있었다.
     collectIntervals: {
       realtimeMinutes: COLLECT_INTERVAL_MINUTES,
+      // 일간·주간·월간도 이 간격으로 서점이 바꿨는지 확인한다(followStores).
+      // standardHours 는 이제 전부를 다시 받아 놓친 것을 세는 간격이다.
+      followMinutes: COLLECT_INTERVAL_MINUTES,
       standardHours: STANDARD_REFRESH_MS / 3600000
     }
   };
@@ -4018,11 +4172,15 @@ const SNAPSHOT_CACHE_CONTROL =
 // 아예 돌지 않았다. 동시에 연 네 명이 모두 같은 옛날 값을 받았다.
 const NO_CACHE_CONTROL = "no-store";
 
-// 분야 목록은 대시보드 스냅샷보다 더 오래 들고 있어도 된다. 실시간이 60분,
-// 일반이 6시간마다 수집되므로 5분은 한참 짧다. 이걸 60초로 두면 분야를 처음
-// 열 때마다 CDN이 MISS를 내고 함수까지 다녀와 1초가 걸린다.
+// 분야 목록도 스냅샷처럼 짧게만 들고 있게 한다.
+//
+// 예전 값은 s-maxage=300, stale-while-revalidate=3600 이었다. CDN 이 5분 지난 답을
+// 한 시간까지 그대로 내줘도 된다는 뜻이라, 한동안 아무도 안 연 분야를 열면 한 시간 전
+// 순위가 먼저 보였다 — 실시간은 그사이 서점이 순위를 갈아 끼운 뒤다. 분야를 처음 열 때
+// CDN 이 MISS 를 내고 함수까지 다녀오느라 1초쯤 걸리는 것은 감수한다. 서점과 같은 값을
+// 보여 주는 것이 먼저다.
 const LIST_CACHE_CONTROL =
-  "public, max-age=30, s-maxage=300, stale-while-revalidate=3600";
+  "public, max-age=0, s-maxage=60, stale-while-revalidate=60";
 
 // HTML 은 스냅샷과 같은 정책을 쓰면 안 된다. 이 문서 안에는 첫 화면용 데이터가
 // 통째로 박혀 있어서, CDN 이 들고 있는 시간이 곧 "첫 화면이 옛날 값으로 그려지는
@@ -4329,6 +4487,655 @@ async function refreshStandardSources() {
   );
 }
 
+// ── 서점 따라가기 ─────────────────────────────────────────────────────────
+//
+// 일간·주간·월간도 실시간처럼 "서점이 바꾼 것을 보고" 받는다.
+//
+// 예전에는 이 목록들을 6시간마다(03·09·15·21시) 한꺼번에 받았다. 그런데 서점이 새 집계를
+// 올리는 때는 그 시각과 무관하다. 순위 이력으로 세어 보니(2026-11-20 ~ 12-03):
+//   교보 일간·온라인 주간   03:05~04:35 사이에 바뀌는데 화면은 09:04 에 따라갔다
+//   알라딘 주간             03:04~06:54 사이에 바뀌는데 화면은 09:04 에 따라갔다
+//   알라딘 일간             자정 무렵 바뀌는데 화면은 03:04 에 따라갔다
+//   교보 종합 주간          수요일 09~12시 사이에 바뀌는데 화면은 15:05 에 따라갔다
+// 즉 매일 아침 09시까지 화면의 일간·주간은 전날 것이었다. 읽는 법이 틀린 것이 아니라
+// 늦게 본 것이다 — 같은 날 낮에 서점에서 목록 261개를 직접 받아 견주니 259개가 같았고,
+// 다른 하나는 종합 실시간과 따로 움직인 알라딘 분야 실시간이었다.
+//
+// 그래서 회차(5분)마다
+//   1) 묶음의 기준 목록(종합 일간·주간…)이 바뀌었는지 보고(교보는 API 한 번, 예스24·
+//      알라딘은 첫 쪽 한 장), 바뀌었으면 기준 목록을 온전히 다시 받는다.
+//   2) 기준 목록이 바뀐 묶음의 분야 목록 가운데 아직 따라오지 않은 것을 다시 받는다
+//      (followDueReason).
+//   3) 상상스퀘어 책이 올라 있는 목록은 기준 목록이 그대로여도 돌아가며 다시 본다
+//      (followRotation) — 기준 목록과 따로 움직이는 변화까지 잡으려는 것이다.
+// 무엇을 다시 받을지는 저장된 값(받은 시각·바뀐 시각·기준 날짜)만 보고 정한다. 따로
+// 기억해 두는 것이 없어서 수집기가 다시 떠도, 요청마다 새로 뜨는 Vercel(알라딘)에서도
+// 같은 판단이 나온다.
+//
+// 6시간마다 하는 전수 수집은 그대로 둔다. 이제는 "놓친 것이 있는지 세는 검사"다 —
+// 따라가기가 제대로 돌면 전수 수집이 새로 발견하는 변화는 없어야 한다(followLateChanges).
+
+// 기준 목록이 바뀐 뒤 이 시간 동안만 분야 목록을 쫓는다. 그 뒤는 돌아가며 보기와 전수
+// 수집이 맡는다 — 서점이 그 분야만 며칠째 안 올리는 것일 수도 있다.
+const FOLLOW_CHASE_LIMIT_MS = 3.5 * HOUR_MS;
+// 기준 날짜가 뒤처진 목록은 처음 30분은 회차마다, 그 뒤로는 15분마다 다시 받는다.
+const FOLLOW_CHASE_EAGER_MS = 30 * 60 * 1000;
+const FOLLOW_CHASE_SLOW_MS = 15 * 60 * 1000;
+// 기준 날짜가 없는 목록은 "다시 받았는데 그대로"가 아직 안 올라온 것인지 정말 그대로인지
+// 가릴 수 없다. 기준 목록이 바뀐 뒤 이만큼 지날 때마다 한 번씩 더 받아 본다 — 바뀐 것이
+// 보이면 그 목록은 거기서 끝이라, 늦게 올라오는 분야만 끝까지 쫓게 된다. 실시간은 한 시간
+// 안에 기준 목록이 또 바뀌어 처음부터 다시 받으므로 짧게 둔다.
+const FOLLOW_SETTLE_CHECKS_MS = {
+  realtime: [10, 30].map((minutes) => minutes * 60 * 1000),
+  fixed: [10, 30, 60, 120, 180].map((minutes) => minutes * 60 * 1000)
+};
+// 돌아가며 다시 보는 간격. 상상스퀘어 책이 올라 있는 목록(그 순위가 첫 화면 카드에 그대로
+// 나간다)만 돌아가며 본다. 기준 목록과 따로 움직이는 변화가 있더라도 이 목록들은 이 간격
+// 안에 따라간다. 나머지 목록은 위의 쫓기와 전수 수집이 맡는다. 고정 목록의 간격을 한
+// 시간보다 짧게 둔 것은 순위 대조 검사가 한 시간에 한 번 돌기 때문이다 — 두 검사 연속으로
+// 같은 자리가 서점보다 늦으면 놓친 것으로 보고 알린다(scripts/notifier.js 의 drift).
+const FOLLOW_ROTATE_MS = {
+  realtime: { focus: 15 * 60 * 1000, other: 0 },
+  fixed: { focus: 50 * 60 * 1000, other: 0 }
+};
+// 한 회차에 돌아가며 다시 볼 목록 수(2026-12-03 에 세어 보니 상상스퀘어 책이 있는 분야
+// 목록은 알라딘 고정 16·실시간 6, 교보 고정 12, 예스24 고정 15·실시간 8 개였다).
+//   교보    고정 목록은 같은 기준 날짜 안에서도 순위가 움직인다(rankingContentKey 설명).
+//           목록 하나가 API 요청 한 번이라 싸다. 실시간 분야는 종합 실시간에서 나눠 쓴다.
+//   알라딘  기준 날짜를 적지 않아 따라왔는지 알 길이 없다.
+//   예스24  두지 않는다. 일간은 날짜, 실시간은 시각을 목록마다 적어 줘서 위의 쫓기로 알 수
+//           있고, 주간은 한 주에 한 번 바뀐다. 목록 하나가 5쪽이라 돌려 보기에는 비싸다.
+const FOLLOW_ROTATE_LIMIT = {
+  kyobo: { realtime: 0, fixed: 2 },
+  aladin: { realtime: 3, fixed: 2 }
+};
+// 한 회차에 서점 하나에서 다시 받을 목록 수의 상한. 넘친 것은 다음 회차가 받는다.
+const FOLLOW_ROUND_LIMIT = { kyobo: 60, yes24: 30, aladin: 40 };
+// 따라가다 실패한 목록은 이만큼 쉬었다 다시 받는다. 실패한 목록을 다시 받는 간격
+// (loadSource 의 catch)과 같게 둔다 — 슬랙 알림이 "20분 뒤에도 안 되면"을 기준으로 센다.
+const FOLLOW_RETRY_MS = INCOMPLETE_RETRY_MS;
+// 한국 시간 10:00~10:25 에는 분야 목록을 무더기로 받지 않는다(scripts/collector.js 의
+// ALL_SCOPE_HOURS 설명 — admin 배치가 같은 IP 로 같은 서점을 긁는 시간이다). 기준
+// 목록 확인은 요청 몇 건이라 그대로 한다.
+const FOLLOW_QUIET_KST = [[10 * 60, 10 * 60 + 25]];
+// 전수 수집이 찾아낸 변화를 "놓친 것"으로 세는 기준. 기준 목록이 바뀐 지 이만큼
+// 지났는데도 분야 목록이 그제야 바뀌었으면 따라가기가 놓친 것이다.
+const FOLLOW_LATE_MS = 15 * 60 * 1000;
+// 바뀐 것을 본 고정 목록은 이만큼 뒤에 한 번 더 받아 굳었는지 본다(followDueReason 의 confirm).
+const FOLLOW_CONFIRM_MS = 10 * 60 * 1000;
+// 예스24·알라딘의 기준 목록은 회차마다 첫 쪽만 본다. 첫 쪽 아래(예스24 25위~, 알라딘 51위~)만
+// 움직인 것은 그걸로 알 수 없으므로 이 간격으로 목록 전체를 다시 받는다.
+const FOLLOW_SENTINEL_FULL_MS = 55 * 60 * 1000;
+// 기준 목록보다 이만큼 앞서 바뀐 분야 목록은 같은 때 바뀐 것으로 친다. 전수 수집은
+// 목록을 한꺼번에 받아서 분야 목록이 기준 목록보다 몇 초~2분 먼저 저장되기도 한다.
+// 그걸 "기준 목록이 바뀐 뒤로 그대로"로 읽으면 이미 바뀐 목록을 세 시간 동안 쫓는다.
+const FOLLOW_SAME_BATCH_MS = 3 * 60 * 1000;
+
+function followMembers(storeId, period) {
+  return SOURCES.filter(
+    (source) =>
+      source.storeId === storeId &&
+      source.group === "category" &&
+      !source.derived &&
+      (period === "realtime" ? source.realtime : !source.realtime && source.period === period)
+  ).map((source) => source.id);
+}
+
+// 같은 때 같이 바뀌는 목록의 묶음. sentinel 이 그 묶음의 기준 목록(종합)이다.
+//   stamped   목록마다 서점이 기준 날짜를 적어 준다 — 분야 목록의 날짜가 기준 목록과
+//             같으면 따라온 것이다. 예스24 주간은 날짜를 목록 페이지가 아니라 주 선택
+//             목록에서 한 번 받아 나눠 쓰므로(resolveYes24WeekStamp) 목록별 신호가 못 된다.
+//   realtime  기준 목록은 실시간 확인(probeRealtimeSources)이 이미 받는다.
+const FOLLOW_GROUPS = [
+  { key: "kyobo-daily", storeId: "kyobo", label: "교보 일간", sentinel: "kyobo-online-daily", period: "daily", stamped: true },
+  { key: "kyobo-weekly", storeId: "kyobo", label: "교보 주간", sentinel: "kyobo-online-weekly", period: "weekly", stamped: true },
+  { key: "kyobo-total-weekly", storeId: "kyobo", label: "교보 종합 주간", sentinel: "kyobo-total-weekly", period: "", stamped: true },
+  { key: "kyobo-monthly", storeId: "kyobo", label: "교보 월간", sentinel: "kyobo-online-monthly", period: "", stamped: true },
+  { key: "yes24-daily", storeId: "yes24", label: "예스24 일간", sentinel: "yes24-day", period: "daily", stamped: true },
+  { key: "yes24-weekly", storeId: "yes24", label: "예스24 주간", sentinel: "yes24-bestseller", period: "weekly", stamped: false },
+  { key: "aladin-daily", storeId: "aladin", label: "알라딘 일간", sentinel: "aladin-daily", period: "daily", stamped: false },
+  { key: "aladin-weekly", storeId: "aladin", label: "알라딘 주간", sentinel: "aladin-weekly", period: "weekly", stamped: false },
+  { key: "yes24-realtime", storeId: "yes24", label: "예스24 실시간", sentinel: "yes24-realtime", period: "realtime", stamped: true, realtime: true },
+  { key: "aladin-realtime", storeId: "aladin", label: "알라딘 실시간", sentinel: "aladin-now", period: "realtime", stamped: false, realtime: true }
+].map((group) => ({
+  ...group,
+  realtime: group.realtime === true,
+  members: group.period ? followMembers(group.storeId, group.period) : []
+}));
+
+function followMetaOf(payload, waitUntil = 0) {
+  return {
+    updatedAt: payload.updatedAt || "",
+    checkedAt: payload.checkedAt || "",
+    sourceStamp: payload.sourceStamp || "",
+    focusKey: payload.focusKey || "",
+    probeKey: payload.probeKey || "",
+    waitUntil
+  };
+}
+
+// 목록마다 판단에 쓰는 값만 받는다. 목록 본문은 받지 않는다(행 하나가 50KB 안팎이다).
+async function readSourceMeta(ids) {
+  const meta = new Map();
+
+  if (!ids.length) {
+    return meta;
+  }
+
+  if (getSupabaseConfig()) {
+    for (let index = 0; index < ids.length; index += 80) {
+      const rows = await supabaseRequest(
+        "source_snapshots?select=id,updatedAt:payload->>updatedAt,checkedAt:payload->>checkedAt," +
+          "sourceStamp:payload->>sourceStamp,focusKey:payload->>focusKey,probeKey:payload->>probeKey" +
+          `&id=in.(${ids
+            .slice(index, index + 80)
+            .map(encodeURIComponent)
+            .join(",")})`
+      );
+
+      (Array.isArray(rows) ? rows : []).forEach((row) => {
+        meta.set(row.id, followMetaOf(row));
+      });
+    }
+
+    return meta;
+  }
+
+  // Supabase 없이 돌릴 때(시험)는 같은 폴더의 파일 캐시를 본다.
+  await Promise.all(
+    ids.map(async (id) => {
+      try {
+        const parsed = JSON.parse(await fs.readFile(getSourceCachePath(id), "utf8"));
+
+        if (parsed && parsed.payload) {
+          meta.set(id, followMetaOf(parsed.payload));
+        }
+      } catch (error) {
+        // 행이 없다.
+      }
+    })
+  );
+
+  return meta;
+}
+
+// 저장소에서 읽어 온 값을 들고 있는다. 수집기는 맡은 서점의 행을 혼자 쓰므로, 한 번
+// 읽은 뒤로는 제 손으로 받은 값(cache)만 따라가면 된다.
+const followMetaMemo = new Map();
+// 따라가다 실패한 목록을 다시 받을 시각.
+const followRetryAt = new Map();
+
+async function readFollowMeta(ids) {
+  const meta = new Map();
+  // 요청 하나 동안만 서점을 맡은 프로세스(Vercel)는 메모리를 믿지 않는다. 같은 행을
+  // 다른 인스턴스가 그사이 새로 썼을 수 있다.
+  const scoped = Boolean(collectScope.getStore());
+  const missing = [];
+
+  for (const id of ids) {
+    const cached = scoped ? null : cache.get(id);
+
+    if (cached && cached.payload && cached.payload.checkedAt) {
+      // 덜 받아서 직전 목록을 붙들고 있으면(findHoldReason) 그 만료가 곧 다시 받을 시각이다.
+      const heldUntil = cached.payload.stale ? cached.expiresAt : 0;
+
+      meta.set(id, followMetaOf(cached.payload, Math.max(heldUntil, followRetryAt.get(id) || 0)));
+    } else if (!scoped && followMetaMemo.has(id)) {
+      meta.set(id, { ...followMetaMemo.get(id), waitUntil: followRetryAt.get(id) || 0 });
+    } else {
+      missing.push(id);
+    }
+  }
+
+  if (missing.length) {
+    const rows = await readSourceMeta(missing);
+
+    rows.forEach((value, id) => {
+      meta.set(id, { ...value, waitUntil: scoped ? 0 : followRetryAt.get(id) || 0 });
+
+      if (!scoped) {
+        followMetaMemo.set(id, value);
+      }
+    });
+  }
+
+  return meta;
+}
+
+// 이 분야 목록을 지금 다시 받아야 하는가. 받아야 하면 이유를, 아니면 "" 를 돌려준다.
+//   new     기준 목록이 바뀐 뒤로 아직 받지 않았다.
+//   behind  받았는데 기준 날짜가 기준 목록보다 뒤처져 있다(서점이 그 분야를 아직 안 올렸다).
+//   settle  받았는데 순위가 그대로다. 기준 날짜가 없어 따라온 것인지 알 수 없다.
+//   confirm 바뀐 것을 받았다. 서점이 올리는 도중이었을 수 있어 한 번 더 받아 본다.
+function followDueReason(group, sentinel, member, now) {
+  const flipAt = Date.parse((sentinel && sentinel.updatedAt) || "");
+
+  if (!Number.isFinite(flipAt)) {
+    return "";
+  }
+
+  const age = now - flipAt;
+
+  if (age < 0 || age > FOLLOW_CHASE_LIMIT_MS) {
+    return "";
+  }
+
+  if (!member) {
+    return "new";
+  }
+
+  if (member.waitUntil > now) {
+    return "";
+  }
+
+  const checked = Date.parse(member.checkedAt || "") || 0;
+
+  if (checked < flipAt) {
+    return "new";
+  }
+
+  const changed = Date.parse(member.updatedAt || "") || 0;
+  const stamped = group.stamped && sentinel.sourceStamp && member.sourceStamp;
+
+  if (stamped && member.sourceStamp !== sentinel.sourceStamp) {
+    const gap = age < FOLLOW_CHASE_EAGER_MS ? 0 : FOLLOW_CHASE_SLOW_MS;
+
+    return now - checked >= gap ? "behind" : "";
+  }
+
+  if (!stamped && changed < flipAt - FOLLOW_SAME_BATCH_MS) {
+    for (const wait of FOLLOW_SETTLE_CHECKS_MS[group.realtime ? "realtime" : "fixed"]) {
+      if (age >= wait && checked < flipAt + wait) {
+        return "settle";
+      }
+    }
+
+    return "";
+  }
+
+  // 바뀐 것을 본 목록도 조금 뒤에 한 번 더 받는다. 서점이 새 집계를 올리는 도중에 받았으면
+  // 그 뒤에 마저 바뀐 순위를 놓친다 — 예전에는 서점이 다 올린 지 몇 시간 뒤에 받아서 없던
+  // 일인데, 이제는 서점이 바꾸는 바로 그때 받는다. 또 바뀌어 있으면 거기서 다시 센다.
+  if (
+    !group.realtime &&
+    changed >= flipAt - FOLLOW_SAME_BATCH_MS &&
+    now >= changed + FOLLOW_CONFIRM_MS &&
+    checked < changed + FOLLOW_CONFIRM_MS
+  ) {
+    return "confirm";
+  }
+
+  return "";
+}
+
+// 상상스퀘어 책이 올라 있는 목록 가운데 오래 안 본 것을 고른다(서점별·종류별 상한까지).
+function followRotation(groups, meta, now, taken, options = {}) {
+  const picked = [];
+  const byBucket = new Map();
+
+  for (const group of groups) {
+    if (options.realtimeOnly && !group.realtime) {
+      continue;
+    }
+
+    const kind = group.realtime ? "realtime" : "fixed";
+    const limit = (FOLLOW_ROTATE_LIMIT[group.storeId] || {})[kind] || 0;
+
+    if (!limit) {
+      continue;
+    }
+
+    const bucketKey = `${group.storeId}:${kind}`;
+    const bucket = byBucket.get(bucketKey) || { limit, candidates: [] };
+    byBucket.set(bucketKey, bucket);
+
+    for (const id of group.members) {
+      const member = meta.get(id);
+
+      if (!member || taken.has(id) || member.waitUntil > now) {
+        continue;
+      }
+
+      const hasFocus = Boolean(member.focusKey) && member.focusKey !== "-";
+      const every = hasFocus ? FOLLOW_ROTATE_MS[kind].focus : FOLLOW_ROTATE_MS[kind].other;
+      const checked = Date.parse(member.checkedAt || "") || 0;
+
+      if (every && now - checked >= every) {
+        bucket.candidates.push({ id, overdue: (now - checked) / every });
+      }
+    }
+  }
+
+  byBucket.forEach((bucket) => {
+    bucket.candidates
+      .sort((a, b) => b.overdue - a.overdue)
+      .slice(0, bucket.limit)
+      .forEach((entry) => picked.push(entry.id));
+  });
+
+  return picked;
+}
+
+function inFollowQuietWindow(now) {
+  const kst = new Date(now + 9 * HOUR_MS);
+  const minutes = kst.getUTCHours() * 60 + kst.getUTCMinutes();
+
+  return FOLLOW_QUIET_KST.some(([from, to]) => minutes >= from && minutes < to);
+}
+
+// 기준 목록의 첫 쪽만 받아 저장된 값과 견준다. 바뀌었으면 true.
+// 교보는 API 한 번이 목록 전체라 견줄 것 없이 그냥 다시 받는다(늘 true).
+async function probeFixedSentinel(group, known) {
+  const definition = sourceById.get(group.sentinel);
+  const upTo = PROBE_RANKS[definition.storeId];
+
+  if (!upTo) {
+    return true;
+  }
+
+  const html = await fetchText(definition.sourceUrl, { accept: "text/html,application/xhtml+xml" });
+  let items;
+  let stamp = "";
+
+  if (definition.storeId === "yes24") {
+    items = html
+      .split(/<li class="[^"]*" data-goods-no="/)
+      .slice(1)
+      .map(mapYes24Block)
+      .filter(Boolean);
+    stamp = definition.period === "daily" ? parseYes24DayStamp(html) : "";
+  } else {
+    items = html
+      .split(/<div class="ss_book_box"[^>]*>/)
+      .slice(1)
+      .map(mapAladinBlock)
+      .filter(Boolean);
+  }
+
+  items = dedupeByRank(items);
+
+  if (!items.length) {
+    throw new Error(`${group.label} 첫 페이지에서 목록을 찾지 못했습니다: ${definition.sourceUrl}`);
+  }
+
+  // 견줄 값이 아직 없다(이 값을 저장하기 전에 쓴 행). 한 번 온전히 받으면 생긴다.
+  if (!known || !known.probeKey) {
+    return true;
+  }
+
+  if (group.stamped && stamp && known.sourceStamp && stamp !== known.sourceStamp) {
+    return true;
+  }
+
+  return probeKeyOf(definition.storeId, items) !== known.probeKey;
+}
+
+// 기준 목록을 첫 쪽만 보지 않고 통째로 다시 받을 때인가. 오래 안 받았거나, 바뀐 뒤로
+// 굳었는지 아직 다시 보지 않았을 때다.
+function followSentinelOverdue(known, now) {
+  if (!known || !known.checkedAt) {
+    return false;
+  }
+
+  const checked = Date.parse(known.checkedAt) || 0;
+  const changed = Date.parse(known.updatedAt || "") || 0;
+
+  if (now - checked >= FOLLOW_SENTINEL_FULL_MS) {
+    return true;
+  }
+
+  return now >= changed + FOLLOW_CONFIRM_MS && checked < changed + FOLLOW_CONFIRM_MS;
+}
+
+// 서점 따라가기 한 회차. options.blocked 는 이번 회차에 이미 응답이 없던 서점이다
+// — 답하지 않는 서점을 목록 수십 개로 다시 두드리지 않는다.
+async function followStores(options = {}) {
+  const startedAt = Date.now();
+  const report = {
+    flips: [],
+    reloaded: { new: 0, behind: 0, settle: 0, confirm: 0, rotate: 0 },
+    changed: 0,
+    visible: false,
+    failed: 0,
+    deferred: 0,
+    blocked: []
+  };
+  const groups = FOLLOW_GROUPS.filter((group) => ownsStore(group.storeId));
+
+  if (!groups.length) {
+    return report;
+  }
+
+  const ids = [...new Set(groups.flatMap((group) => [group.sentinel, ...group.members]))];
+  const meta = await readFollowMeta(ids);
+  const blocked = new Set(options.blocked || []);
+  const scoped = Boolean(collectScope.getStore());
+
+  const load = async (id) => {
+    const before = meta.get(id) || null;
+    const previous = scoped ? null : (cache.get(id) || {}).payload || null;
+    const definition = sourceById.get(id);
+    const payload = await loadSource(id, { force: true });
+    const ok = !payload.stale && !payload.error;
+
+    if (!ok) {
+      // 붙든 것(held)은 loadSource 가 제 간격으로 다시 받게 해 두었다. 실패는 여기서 쉰다.
+      const held = payload.cacheState === "held";
+
+      if (!held) {
+        report.failed += 1;
+        followRetryAt.set(id, Date.now() + FOLLOW_RETRY_MS);
+      }
+
+      meta.set(id, { ...(before || followMetaOf({})), waitUntil: Date.now() + FOLLOW_RETRY_MS });
+      return { id, ok: false, held, changed: false };
+    }
+
+    followRetryAt.delete(id);
+    meta.set(id, followMetaOf(payload));
+
+    const changed = payload.updatedAt !== ((before && before.updatedAt) || "");
+
+    if (changed) {
+      report.changed += 1;
+
+      // 분야 목록은 상상스퀘어 책의 자리가 달라졌을 때만 첫 화면이 달라진다(focusKeyOf).
+      if (
+        definition.group !== "category" ||
+        !previous ||
+        focusKeyOf(previous.items) !== payload.focusKey
+      ) {
+        report.visible = true;
+      }
+    }
+
+    return { id, ok: true, changed, payload };
+  };
+
+  // 1) 기준 목록.
+  await Promise.all(
+    groups
+      .filter((group) => !group.realtime && !blocked.has(group.storeId))
+      .map(async (group) => {
+        const known = meta.get(group.sentinel);
+
+        if (known && known.waitUntil > startedAt) {
+          return;
+        }
+
+        try {
+          if (
+            !followSentinelOverdue(known, startedAt) &&
+            !(await probeFixedSentinel(group, known))
+          ) {
+            return;
+          }
+
+          // 주 범위(기준 날짜)를 6시간 들고 있는다. 새 주가 올라온 것이면 옛 범위가 붙는다.
+          if (group.key === "yes24-weekly") {
+            yes24WeekCache.clear();
+          }
+
+          const result = await load(group.sentinel);
+
+          if (!result.ok) {
+            // 기준 목록을 못 받았으면 이 서점의 분야 목록도 이번 회차에는 받지 않는다.
+            // 덜 받아 붙든 것(held)은 서점이 답은 한 것이라 막지 않는다 — 기준 목록의
+            // "바뀐 시각"이 그대로라 이 묶음의 분야 목록은 어차피 다시 받을 것이 없다.
+            if (!result.held) {
+              blocked.add(group.storeId);
+            }
+          } else if (result.changed) {
+            report.flips.push({
+              group: group.key,
+              label: group.label,
+              stamp: result.payload.sourceStamp || "",
+              members: group.members.length
+            });
+          }
+        } catch (error) {
+          report.failed += 1;
+          blocked.add(group.storeId);
+          console.error(`[follow] ${group.label} 기준 목록 확인 실패:`, error.message || error);
+        }
+      })
+  );
+
+  // 2) 따라오지 않은 분야 목록, 3) 돌아가며 다시 볼 목록.
+  const now = Date.now();
+  const quiet = inFollowQuietWindow(now);
+  const due = [];
+  const taken = new Set();
+  const order = { new: 0, behind: 1, settle: 2, confirm: 3, rotate: 4 };
+
+  for (const group of groups) {
+    if (blocked.has(group.storeId)) {
+      continue;
+    }
+
+    const sentinel = meta.get(group.sentinel);
+
+    for (const id of group.members) {
+      const why = followDueReason(group, sentinel, meta.get(id), now);
+
+      if (!why) {
+        continue;
+      }
+
+      // 실시간 분야 목록은 서너 개씩이라 조용한 시간에도 받는다.
+      if (quiet && !group.realtime) {
+        report.deferred += 1;
+        continue;
+      }
+
+      due.push({ id, why, storeId: group.storeId });
+      taken.add(id);
+    }
+  }
+
+  followRotation(
+    groups.filter((group) => !blocked.has(group.storeId)),
+    meta,
+    now,
+    taken,
+    { realtimeOnly: quiet }
+  ).forEach((id) => {
+    due.push({ id, why: "rotate", storeId: sourceById.get(id).storeId });
+  });
+
+  due.sort((a, b) => order[a.why] - order[b.why]);
+
+  const perStore = new Map();
+  const picked = due.filter((entry) => {
+    const used = perStore.get(entry.storeId) || 0;
+
+    if (used >= (FOLLOW_ROUND_LIMIT[entry.storeId] || 20)) {
+      report.deferred += 1;
+      return false;
+    }
+
+    perStore.set(entry.storeId, used + 1);
+    return true;
+  });
+
+  await Promise.all(
+    picked.map(async (entry) => {
+      try {
+        const result = await load(entry.id);
+
+        if (result.ok) {
+          report.reloaded[entry.why] += 1;
+        }
+      } catch (error) {
+        report.failed += 1;
+        console.error(`[follow] ${entry.id}:`, error.message || error);
+      }
+    })
+  );
+
+  report.blocked = [...blocked];
+  report.elapsedMs = Date.now() - startedAt;
+
+  return report;
+}
+
+// 전수 수집이 그제야 찾아낸 변화. 기준 목록은 그대로인데 분야 목록만 바뀌어 있었다면
+// 따라가기가 놓쳤거나, 그 분야가 기준 목록과 따로 움직이는 것이다. 어느 쪽이든 그동안
+// 화면이 서점과 달랐다는 뜻이라 세어 둔다(아침 점검에 적는다).
+function followLateChanges(before, after, sweepStartedAt) {
+  const late = [];
+
+  for (const group of FOLLOW_GROUPS) {
+    if (group.realtime || !ownsStore(group.storeId)) {
+      continue;
+    }
+
+    const sentinelBefore = before.get(group.sentinel);
+    const sentinelAfter = after.get(group.sentinel);
+
+    // 기준 목록이 이번 전수 수집에서 바뀌었으면 묶음 전체가 지금 넘어가는 중이다.
+    if (
+      !sentinelBefore ||
+      !sentinelAfter ||
+      sentinelBefore.updatedAt !== sentinelAfter.updatedAt
+    ) {
+      continue;
+    }
+
+    const flipAt = Date.parse(sentinelBefore.updatedAt || "") || 0;
+
+    if (sweepStartedAt - flipAt < FOLLOW_LATE_MS) {
+      continue;
+    }
+
+    for (const id of group.members) {
+      const memberBefore = before.get(id);
+      const memberAfter = after.get(id);
+
+      if (
+        memberBefore &&
+        memberAfter &&
+        memberBefore.updatedAt &&
+        memberAfter.updatedAt !== memberBefore.updatedAt
+      ) {
+        late.push({ id, storeId: group.storeId, name: sourceById.get(id).name, group: group.label });
+      }
+    }
+  }
+
+  return late;
+}
+
+function followFixedIds() {
+  return [
+    ...new Set(
+      FOLLOW_GROUPS.filter((group) => !group.realtime && ownsStore(group.storeId)).flatMap(
+        (group) => [group.sentinel, ...group.members]
+      )
+    )
+  ];
+}
+
 let snapshotRebuild = null;
 let snapshotRebuildForced = null;
 
@@ -4533,7 +5340,9 @@ async function runCollection(options = {}) {
   }
 
   let probe = null;
-  let foreign = { changed: false, changedIds: [] };
+  let follow = null;
+  let late = [];
+  let foreign = { changed: false, visible: false, changedIds: [] };
 
   try {
     foreign = await refreshForeignSources();
@@ -4543,7 +5352,15 @@ async function runCollection(options = {}) {
   }
 
   if (scope === "all") {
+    // 전수 수집은 이제 "놓친 것이 있는지 세는 검사"이기도 하다(followLateChanges).
+    const before = await readFollowMeta(followFixedIds()).catch(() => null);
+
     await Promise.allSettled([refreshRealtimeSources(), refreshStandardSources()]);
+
+    if (before) {
+      const after = await readFollowMeta(followFixedIds()).catch(() => null);
+      late = after ? followLateChanges(before, after, startedAt) : [];
+    }
   } else {
     // 바뀐 서점만 다시 가져온다. 세 곳은 순위를 갈아 끼우는 시각이 서로
     // 달라서(교보가 11:00 기준을 올린 순간에도 예스24는 09:00 기준이다),
@@ -4552,17 +5369,30 @@ async function runCollection(options = {}) {
     const result = await collectRealtimeOnce({ force: options.force === true });
     probe = result.probe;
 
-    // 아무것도 안 바뀌었으면 여기서 끝낸다. 스냅샷을 다시 쓰면 ▲▼ 의
-    // 비교 기준이 방금으로 당겨진다. 대신 확인했다는 기록은 반드시 남긴다 —
+    // 일간·주간·월간과, 종합 실시간과 따로 움직이는 분야 목록을 따라간다(followStores).
+    // 여기서 무엇이 잘못돼도 실시간 수집까지 버리지 않는다.
+    try {
+      follow = await followStores({
+        blocked: probe.results.filter((entry) => !entry.ok).map((entry) => entry.storeId)
+      });
+    } catch (error) {
+      console.error("[collect] 서점 따라가기 실패:", error);
+    }
+
+    // 첫 화면에 보이는 것이 하나도 안 바뀌었으면 여기서 끝낸다. 스냅샷을 다시 쓰면
+    // ▲▼ 의 비교 기준이 방금으로 당겨진다. 분야 목록만 바뀐 것은 목록 행에 이미
+    // 저장됐고 화면은 그 행을 읽는다(/api/list). 대신 확인했다는 기록은 반드시 남긴다 —
     // 이 길로 끝나면 스냅샷을 안 쓰므로, 없으면 화면에 흔적이 하나도 없다.
-    if (!result.changed && !foreign.changed) {
+    if (!result.changed && !foreign.visible && !(follow && follow.visible)) {
       await writeCollectHeartbeat();
       return {
         ok: true,
         scope,
         skipped: true,
-        reason: "순위가 지난 수집과 같아 건너뛰었습니다.",
+        reason: "첫 화면에 보이는 순위가 지난 수집과 같아 건너뛰었습니다.",
         probe: probe.results,
+        follow,
+        foreignChanged: foreign.changedIds,
         elapsedMs: Date.now() - startedAt
       };
     }
@@ -4589,6 +5419,8 @@ async function runCollection(options = {}) {
     skipped: false,
     storageError: storageError || undefined,
     probe: probe ? probe.results : undefined,
+    follow: follow || undefined,
+    late: scope === "all" ? late : undefined,
     foreignChanged: foreign.changedIds,
     generatedAt: payload ? payload.generatedAt : null,
     elapsedMs: Date.now() - startedAt
@@ -4612,24 +5444,44 @@ async function runRowCollection(options = {}) {
   }
 
   if (scope === "all") {
+    const before = await readFollowMeta(followFixedIds()).catch(() => null);
+
     await Promise.allSettled([
       refreshRealtimeSources(),
       refreshStandardSources(),
       ownsStore(CATALOG_STORE_ID) ? loadPublisherCatalog({ force: true }) : null
     ]);
 
-    return { ok: true, scope, elapsedMs: Date.now() - startedAt };
+    let late = [];
+
+    if (before) {
+      const after = await readFollowMeta(followFixedIds()).catch(() => null);
+      late = after ? followLateChanges(before, after, startedAt) : [];
+    }
+
+    return { ok: true, scope, late, elapsedMs: Date.now() - startedAt };
   }
 
   const result = await collectRealtimeOnce({ force: options.force === true });
   const probe = result.probe.results;
+  let follow = null;
+
+  // 일간·주간과, 종합 실시간과 따로 움직이는 분야 실시간을 따라간다(followStores).
+  try {
+    follow = await followStores({
+      blocked: probe.filter((entry) => !entry.ok).map((entry) => entry.storeId)
+    });
+  } catch (error) {
+    console.error("[collect-rows] 서점 따라가기 실패:", error);
+  }
 
   return {
     // 서점이 막았거나 못 열었으면 실패로 알린다. 부른 쪽이 연속 실패를 센다.
     ok: probe.length > 0 && probe.every((entry) => entry.ok),
     scope,
-    changed: result.changed,
+    changed: result.changed || Boolean(follow && follow.changed),
     probe,
+    follow: follow || undefined,
     elapsedMs: Date.now() - startedAt
   };
 }
@@ -4982,6 +5834,7 @@ async function handleRequest(request, response) {
       },
       scheduler: {
         realtimeMinutes: REALTIME_REFRESH_MS / 60000,
+        followMinutes: COLLECT_INTERVAL_MINUTES,
         standardHours: STANDARD_REFRESH_MS / 3600000
       }
     });
