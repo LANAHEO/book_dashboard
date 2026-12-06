@@ -4946,6 +4946,58 @@ const FOLLOW_SENTINEL_FULL_MS = 55 * 60 * 1000;
 // 목록을 한꺼번에 받아서 분야 목록이 기준 목록보다 몇 초~2분 먼저 저장되기도 한다.
 // 그걸 "기준 목록이 바뀐 뒤로 그대로"로 읽으면 이미 바뀐 목록을 세 시간 동안 쫓는다.
 const FOLLOW_SAME_BATCH_MS = 3 * 60 * 1000;
+// 알라딘은 새벽에 분야 목록을 먼저 바꾸고 종합 목록을 나중에 바꾼다. 2026-12-06 주간은 분야
+// 20개가 05:42 전에, 5개가 06:34~06:40, 5개가 06:46 에 바뀌었고 종합은 06:46·06:57 에야
+// 바뀌었다. 종합만 기준으로 삼으면 그 한두 시간 동안 분야 목록이 서점보다 늦다(그날은 마침
+// 05:41 에 수집기가 새로 떠서 전수 수집이 29개를 "그제야 찾음"으로 잡았다 — 평소에는 06:46
+// 종합이 바뀔 때 따라잡혀서 어떤 지표에도 안 남는다).
+// 그래서 이 시간대(한국 시각, 분)에는 분야 목록도 돌아가며 보고, 분야 하나가 종합보다 먼저
+// 바뀐 것을 보면 그때를 묶음이 바뀐 때로 친다(followFlipAt) — 나머지 분야를 바로 다시 받는다.
+// 일간 시간대는 12-06 종합 일간이 01:50 에 바뀐 것과 "자정 무렵"(12-03 관찰)에 맞춘 내 짐작이다.
+const FOLLOW_LEAD_KST = {
+  daily: [23 * 60, 3 * 60],
+  weekly: [2 * 60, 8 * 60]
+};
+// 그 시간대에 분야 목록 하나를 다시 보는 간격. 분야 30개 남짓이 한 회차(1분)에 하나꼴이다.
+const FOLLOW_LEAD_ROTATE_MS = 30 * 60 * 1000;
+
+function inFollowLeadWindow(group, t) {
+  if (!group || !group.lead || !Number.isFinite(t)) {
+    return false;
+  }
+
+  const kst = new Date(t + 9 * HOUR_MS);
+  const minutes = kst.getUTCHours() * 60 + kst.getUTCMinutes();
+  const [from, to] = group.lead;
+
+  // 23:00~03:00 처럼 자정을 넘는 시간대도 있다.
+  return from <= to ? minutes >= from && minutes < to : minutes >= from || minutes < to;
+}
+
+// 이 묶음이 마지막으로 바뀐 때. 보통은 기준 목록(종합)이 바뀐 때다. 알라딘처럼 분야가 먼저
+// 바뀌는 묶음은, 그 시간대에 분야 목록이 기준 목록보다 FOLLOW_LATE_MS 넘게 뒤에 바뀌었으면
+// 그때로 당긴다. 같은 때 함께 바뀐 분야(그 15분 안)로는 다시 당기지 않는다 — 분야마다
+// 묶음 전체를 다시 받지 않도록. 저장된 행만 보고 정하므로 요청마다 새로 뜨는 Vercel 도 같다.
+function followFlipAt(group, sentinel, meta) {
+  let flipAt = Date.parse((sentinel && sentinel.updatedAt) || "");
+
+  if (!group.lead || !Number.isFinite(flipAt)) {
+    return flipAt;
+  }
+
+  const changes = group.members
+    .map((id) => Date.parse(((meta && meta.get(id)) || {}).updatedAt || ""))
+    .filter((t) => Number.isFinite(t))
+    .sort((a, b) => a - b);
+
+  for (const t of changes) {
+    if (t > flipAt + FOLLOW_LATE_MS && inFollowLeadWindow(group, t)) {
+      flipAt = t;
+    }
+  }
+
+  return flipAt;
+}
 
 function followMembers(storeId, period) {
   return SOURCES.filter(
@@ -4969,8 +5021,8 @@ const FOLLOW_GROUPS = [
   { key: "kyobo-monthly", storeId: "kyobo", label: "교보 월간", sentinel: "kyobo-online-monthly", period: "", stamped: true },
   { key: "yes24-daily", storeId: "yes24", label: "예스24 일간", sentinel: "yes24-day", period: "daily", stamped: true },
   { key: "yes24-weekly", storeId: "yes24", label: "예스24 주간", sentinel: "yes24-bestseller", period: "weekly", stamped: false },
-  { key: "aladin-daily", storeId: "aladin", label: "알라딘 일간", sentinel: "aladin-daily", period: "daily", stamped: false },
-  { key: "aladin-weekly", storeId: "aladin", label: "알라딘 주간", sentinel: "aladin-weekly", period: "weekly", stamped: false },
+  { key: "aladin-daily", storeId: "aladin", label: "알라딘 일간", sentinel: "aladin-daily", period: "daily", stamped: false, lead: FOLLOW_LEAD_KST.daily },
+  { key: "aladin-weekly", storeId: "aladin", label: "알라딘 주간", sentinel: "aladin-weekly", period: "weekly", stamped: false, lead: FOLLOW_LEAD_KST.weekly },
   { key: "yes24-realtime", storeId: "yes24", label: "예스24 실시간", sentinel: "yes24-realtime", period: "realtime", stamped: true, realtime: true },
   { key: "aladin-realtime", storeId: "aladin", label: "알라딘 실시간", sentinel: "aladin-now", period: "realtime", stamped: false, realtime: true }
 ].map((group) => ({
@@ -5108,8 +5160,11 @@ async function readFollowMeta(ids) {
 //   behind  받았는데 기준 날짜가 기준 목록보다 뒤처져 있다(서점이 그 분야를 아직 안 올렸다).
 //   settle  받았는데 순위가 그대로다. 기준 날짜가 없어 따라온 것인지 알 수 없다.
 //   confirm 바뀐 것을 받았다. 서점이 올리는 도중이었을 수 있어 한 번 더 받아 본다.
-function followDueReason(group, sentinel, member, now) {
-  const flipAt = Date.parse((sentinel && sentinel.updatedAt) || "");
+function followDueReason(group, sentinel, member, now, groupFlipAt) {
+  // 묶음이 바뀐 때. 넘겨받지 않으면 기준 목록이 바뀐 때다(followFlipAt).
+  const flipAt = Number.isFinite(groupFlipAt)
+    ? groupFlipAt
+    : Date.parse((sentinel && sentinel.updatedAt) || "");
 
   if (!Number.isFinite(flipAt)) {
     return "";
@@ -5198,7 +5253,9 @@ function followRotation(groups, meta, now, taken, options = {}) {
       }
 
       const hasFocus = Boolean(member.focusKey) && member.focusKey !== "-";
-      const every = hasFocus ? FOLLOW_ROTATE_MS[kind].focus : FOLLOW_ROTATE_MS[kind].other;
+      // 분야가 종합보다 먼저 바뀌는 시간대에는 상상스퀘어 책이 없는 분야도 돌아가며 본다.
+      const other = inFollowLeadWindow(group, now) ? FOLLOW_LEAD_ROTATE_MS : FOLLOW_ROTATE_MS[kind].other;
+      const every = hasFocus ? Math.min(FOLLOW_ROTATE_MS[kind].focus, other || Infinity) : other;
       const checked = Date.parse(member.checkedAt || "") || 0;
 
       if (every && now - checked >= every) {
@@ -5431,15 +5488,21 @@ async function followStores(options = {}) {
   const taken = new Set();
   const order = { new: 0, behind: 1, settle: 2, confirm: 3, retry: 4, rotate: 5 };
 
+  // 분야가 먼저 바뀐 것을 이번 회차에 새로 알아챘는지 보려고, 받기 전의 "묶음이 바뀐 때"를 둔다.
+  const flipBefore = new Map();
+
   for (const group of groups) {
     if (blocked.has(group.storeId)) {
       continue;
     }
 
     const sentinel = meta.get(group.sentinel);
+    const flipAt = followFlipAt(group, sentinel, meta);
+
+    flipBefore.set(group.key, flipAt);
 
     for (const id of group.members) {
-      const why = followDueReason(group, sentinel, meta.get(id), now);
+      const why = followDueReason(group, sentinel, meta.get(id), now, flipAt);
 
       if (!why) {
         continue;
@@ -5528,6 +5591,28 @@ async function followStores(options = {}) {
     })
   );
 
+  // 돌아가며 본 분야 목록이 종합보다 먼저 바뀌어 있었다. 다음 회차가 나머지 분야를 받는다.
+  for (const group of groups) {
+    if (!group.lead || !flipBefore.has(group.key)) {
+      continue;
+    }
+
+    const sentinel = meta.get(group.sentinel);
+    const before = flipBefore.get(group.key);
+    const after = followFlipAt(group, sentinel, meta);
+    const sentinelAt = Date.parse((sentinel && sentinel.updatedAt) || "");
+
+    if (Number.isFinite(after) && after > (Number.isFinite(before) ? before : 0) && after > sentinelAt) {
+      report.flips.push({
+        group: group.key,
+        label: `${group.label}(분야 먼저)`,
+        stamp: "",
+        members: group.members.length,
+        lead: true
+      });
+    }
+  }
+
   report.blocked = [...blocked];
   report.elapsedMs = Date.now() - startedAt;
 
@@ -5557,7 +5642,8 @@ function followLateChanges(before, after, sweepStartedAt) {
       continue;
     }
 
-    const flipAt = Date.parse(sentinelBefore.updatedAt || "") || 0;
+    // 분야가 먼저 바뀐 것을 따라가기가 이미 알아챘으면 그때부터 잰다.
+    const flipAt = followFlipAt(group, sentinelBefore, before) || 0;
 
     if (sweepStartedAt - flipAt < FOLLOW_LATE_MS) {
       continue;

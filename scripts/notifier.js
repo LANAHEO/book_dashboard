@@ -185,18 +185,26 @@ function clusterByStore(entries) {
     if (last && last.storeId === entry.storeId && entry.from <= last.to + CLUSTER_GAP_MS) {
       last.to = Math.max(last.to, entry.to);
       last.names.add(entry.name);
+      last.error = last.error || entry.error || "";
     } else {
       groups.push({
         storeId: entry.storeId,
         from: entry.from,
         to: entry.to,
-        names: new Set([entry.name])
+        names: new Set([entry.name]),
+        error: entry.error || ""
       });
     }
   }
 
   return groups
-    .map((group) => ({ storeId: group.storeId, from: group.from, to: group.to, count: group.names.size }))
+    .map((group) => ({
+      storeId: group.storeId,
+      from: group.from,
+      to: group.to,
+      count: group.names.size,
+      error: group.error
+    }))
     .sort((a, b) => a.from - b.from);
 }
 
@@ -710,8 +718,15 @@ function createNotifier(deps) {
 
       if (entry.ok) {
         // 풀린 것은 아침 점검에 적으려고 남긴다.
+        // 실패 문구도 남긴다. 풀린 뒤에는 state.failing 이 지워져서, 2026-12-06 교보가 새벽
+        // 8시간 반 동안 못 받힌 이유를 아침에 아무 데서도 찾을 수 없었다.
         if (state.failing[entry.id]) {
-          state.day.failed.push({ ...label, from: state.failing[entry.id].since, to: t });
+          state.day.failed.push({
+            ...label,
+            from: state.failing[entry.id].since,
+            to: t,
+            error: String(state.failing[entry.id].error || "").slice(0, 120)
+          });
         }
 
         if (state.held[entry.id]) {
@@ -1047,7 +1062,8 @@ function createNotifier(deps) {
 
     for (const group of failedGroups.slice(-3)) {
       lines.push(
-        `• 못 받았다가 다시 받은 목록: ${storeLabel(group.storeId)} ${group.count}개 (${range(group)})`
+        `• 못 받았다가 다시 받은 목록: ${storeLabel(group.storeId)} ${group.count}개 (${range(group)})` +
+          (group.error ? ` — 오류: ${escapeSlack(group.error)}` : "")
       );
     }
 
