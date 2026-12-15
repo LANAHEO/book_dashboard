@@ -635,7 +635,9 @@ const YES24_CATEGORY_SOURCES = YES24_CATEGORIES.flatMap((category) =>
         fetchYes24List(sourceUrl, {
           limit: RANK_LIMIT,
           // 실시간 페이지만 한 번에 100권을 내려준다.
-          pages: period === "realtime" ? 1 : YES24_PAGES_FOR_100
+          pages: period === "realtime" ? 1 : YES24_PAGES_FOR_100,
+          // 분야 실시간은 새벽에 정말로 빈다(isYes24NoProducts).
+          allowEmpty: period === "realtime"
         })
     });
   })
@@ -1529,6 +1531,20 @@ function assertFirstPageParsed(storeLabel, url, perPage) {
   if (perPage.length && perPage[0].length === 0) {
     throw new Error(`${storeLabel} 첫 페이지에서 목록을 찾지 못했습니다: ${url}`);
   }
+}
+
+// 예스24가 "이 목록에는 지금 책이 없다"고 직접 답한 쪽인가. 목록 자리(yesBestList)에 책 대신
+// "조회되는 상품이 없습니다" 안내만 들어 있다. 페이지가 깨졌거나 막힌 것과는 다르다 — 그때는
+// 목록 자리부터 없다.
+//
+// 2026-12-15 에 확인했다. 판매가 적은 새벽에는 작은 분야의 실시간 순위(여행·인물·전집)가
+// 정말로 비고, 서점 화면에도 이 안내만 나온다(낮 09시 20분에도 인물 1권, 전집 3권뿐이었다).
+// 이걸 "첫 쪽을 못 읽음"으로 치는 바람에 새벽마다 슬랙에 "예스24 목록 수집 실패"가 갔고,
+// 그 분야 책이 한 권 팔리면 "복구됨"이 갔다.
+function isYes24NoProducts(html) {
+  const list = String(html || "").match(/<ul id="yesBestList"[^>]*>([\s\S]*?)<\/ul>/);
+
+  return Boolean(list) && list[1].includes('class="noData"') && list[1].includes("조회되는 상품이 없습니다");
 }
 
 // 1위부터 시작하지 않으면 이유를 정확히 적는다. 비도서가 걸러진 것과 페이지가
@@ -2457,6 +2473,18 @@ async function fetchYes24List(url, options = {}) {
   const perPage = htmlPages.map((html) =>
     html.split(/<li class="[^"]*" data-goods-no="/).slice(1)
   );
+
+  // 서점이 "지금 이 목록에 책이 없다"고 답했다(isYes24NoProducts). 정말로 빌 수 있는 목록
+  // (분야 실시간 — options.allowEmpty)만 빈 목록으로 받는다. 화면도 서점처럼 비어 보인다.
+  // 종합 실시간·일간·주간은 빌 일이 없으므로 이 답도 그대로 실패로 친다.
+  //
+  // 기준 시각은 비워 둔다. 빈 쪽에는 "지금 시각 기준"이 찍혀 종합 실시간의 기준(한 시간
+  // 전)과 달라지는데, 그러면 서점 따라가기(followDueReason 의 behind)가 이 목록을 뒤처진
+  // 것으로 보고 2분마다 다시 받는다. 비워 두면 다른 목록처럼 종합이 바뀔 때만 다시 받는다.
+  if (options.allowEmpty && perPage[0] && perPage[0].length === 0 && isYes24NoProducts(htmlPages[0])) {
+    return { items: [], sourceStamp: "", warning: "", incomplete: null };
+  }
+
   assertFirstPageParsed("예스24", url, perPage);
 
   const joined = joinYes24Pages(

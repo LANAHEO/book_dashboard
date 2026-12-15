@@ -28,8 +28,10 @@
 //                       "우리 값이 묵어서 다르다"고 봄. 서점이 바꾼 것을 5분마다 따라가므로
 //                       (server.js followStores) 한 번은 막 바뀐 순간일 수 있어도 두 번은 놓친 것이다.
 //   - 장시간 보류      서점이 목록을 끝까지 안 내줘 직전 값을 붙든 지 3시간
-//                       (server.js findHoldReason — 새벽 예스24 일간은 매일 두 시간쯤
-//                       이렇고, 그건 정상이라 알리지 않는다).
+//                       (server.js findHoldReason). 단 예스24 일간은 매일 자정 무렵부터
+//                       새벽 5시 무렵까지 새 날짜 순위를 1쪽만 내줘서 네다섯 시간씩 붙드는
+//                       것이 정상이다 — 이건 07:00 KST 가 지나도 그대로일 때만 알린다
+//                       (heldAlertAt). 예전에는 3시간만 봐서 매일 03시 반쯤 알림이 갔다.
 //
 // 수집기가 아예 죽어 있으면 여기는 돌지 않는다. 그건 밖에서 보는 감시가 알린다
 // (scripts/watchdog.js, .github/workflows/watchdog.yml).
@@ -52,6 +54,16 @@ const STATE_TTL_MS = 30 * 24 * HOUR;
 
 const REMIND_MS = 3 * HOUR;
 const HELD_LIMIT_MS = 3 * HOUR;
+// 예스24 일간의 새벽 대기(한국 시각, 분). 이 사이에 붙들기 시작한 예스24 일간 목록은 그
+// 새벽의 07:00 전에는 "장시간 보류"로 알리지 않는다(heldAlertAt).
+//
+// 예스24 는 자정이 지나면 일간 순위를 아직 집계 전인 새 날짜로 내주는데, 그 날짜에 줄 것이
+// 없어 어느 쪽을 물어도 직전 날짜의 1쪽(1~24위)을 준다(server.js joinYes24Pages). 집계는
+// 새벽 5시 무렵 올라온다 — 2026-12-15 에는 00:31 부터 붙들어 05:03 에 새 순위로 바뀌었다.
+// 그동안 화면은 직전 날짜의 100위까지를 "이전 값"으로 보여 준다(정상). 07시는 그 5시에
+// 두 시간 여유를 둔 것이고, 08:00 아침 점검보다는 앞이다.
+const YES24_DAWN_HOLD_FROM_KST = 23 * 60;
+const YES24_DAWN_HOLD_UNTIL_KST = 7 * 60;
 const GAP_LIMIT_MS = 20 * MINUTE;
 const REPORT_WINDOW_MS = 3 * HOUR;
 const FORGET_MS = 24 * HOUR;
@@ -274,6 +286,36 @@ function span(ms) {
   const hours = Math.floor(minutes / 60);
   const rest = minutes % 60;
   return rest ? `${hours}시간 ${rest}분` : `${hours}시간`;
+}
+
+const isYes24DailyId = (id) => id === "yes24-day" || String(id).startsWith("yes24-daily-");
+
+// 예스24 일간의 새벽 대기로 붙든 목록인가(YES24_DAWN_HOLD_*). 그렇다면 그 새벽이 끝나는
+// 시각(07:00 KST, ms)을, 아니면 0 을 돌려준다.
+function yes24DawnHoldEnd(id, since) {
+  if (!isYes24DailyId(id) || !(since > 0)) {
+    return 0;
+  }
+
+  const p = kstParts(since);
+  const minutes = p.h * 60 + p.mi;
+
+  if (minutes >= YES24_DAWN_HOLD_UNTIL_KST && minutes < YES24_DAWN_HOLD_FROM_KST) {
+    return 0;
+  }
+
+  // 그날 00:00 KST. 23시대에 붙들기 시작했으면 다음 날 아침이 끝이다.
+  const midnight = Date.UTC(p.y, p.mo - 1, p.d) - KST_OFFSET_MS;
+  const nextDay = minutes >= YES24_DAWN_HOLD_FROM_KST ? 24 * HOUR : 0;
+
+  return midnight + nextDay + YES24_DAWN_HOLD_UNTIL_KST * MINUTE;
+}
+
+// 붙든 목록을 "장시간 보류"로 알릴 수 있게 되는 시각.
+function heldAlertAt(id, entry) {
+  const since = Number(entry && entry.since) || 0;
+
+  return Math.max(since + HELD_LIMIT_MS, yes24DawnHoldEnd(id, since));
 }
 
 // "08:00" 또는 "08:00,18:00". 못 읽으면 08:00 하나.
@@ -623,13 +665,13 @@ function createNotifier(deps) {
 
     const heldByStore = new Map();
 
-    for (const entry of Object.values(state.held)) {
-      if (t - entry.since < HELD_LIMIT_MS) {
+    for (const [id, entry] of Object.entries(state.held)) {
+      if (t < heldAlertAt(id, entry)) {
         continue;
       }
 
       const group = heldByStore.get(entry.storeId) || [];
-      group.push(entry);
+      group.push({ ...entry, dawn: yes24DawnHoldEnd(id, entry.since) > 0 });
       heldByStore.set(entry.storeId, group);
     }
 
@@ -639,7 +681,9 @@ function createNotifier(deps) {
       active.set(`held:${storeId}`, {
         name: `${storeLabel(storeId)} 목록 장시간 보류`,
         detail: `${group.length}개 목록이 ${span(t - oldest)}째 직전 순위에 머물러 있습니다 — ${escapeSlack(group[0].reason || "")}`,
-        hint: "서점이 목록을 끝까지 내주지 않는 상태입니다. 화면에는 “이전 값”으로 표시됩니다."
+        hint: group.some((entry) => entry.dawn)
+          ? "예스24 일간은 보통 새벽 5시 무렵 새 날짜 순위를 올리는데, 07시가 지나도 아직 다 올라오지 않았습니다. 화면에는 직전 날짜 순위가 “이전 값”으로 표시됩니다."
+          : "서점이 목록을 끝까지 내주지 않는 상태입니다. 화면에는 “이전 값”으로 표시됩니다."
       });
     }
 
@@ -1409,5 +1453,6 @@ module.exports = {
   isPausedAnswer,
   dueReportSlot,
   parseReportAt,
+  heldAlertAt,
   STATE_ID
 };

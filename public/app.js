@@ -559,7 +559,11 @@ function renderCard(list) {
       : `<div class="panel-empty">${
           state.search
             ? "현재 검색어와 일치하는 책이 없습니다."
-            : `이 순위에는 ${escapeHtml(WATCH_PUBLISHER_NAME)} 책이 없습니다.`
+            : !(list.items || []).length && !list.error
+              ? // 서점 순위 자체가 비었다(새벽의 예스24 작은 분야 실시간, 교보 TOP 100에
+                // 그 분야 책이 없을 때). 서점 화면도 "조회되는 상품이 없습니다"다.
+                "지금 서점의 이 순위에 오른 책이 없습니다."
+              : `이 순위에는 ${escapeHtml(WATCH_PUBLISHER_NAME)} 책이 없습니다.`
         }</div>`;
   // 걸러서 보는 중에는 "100권 수집"이 거짓말이 된다. 화면에는 두세 권만 있는데
   // 100권이라고 적혀 있으면 어느 숫자를 믿어야 할지 알 수 없다.
@@ -1608,7 +1612,9 @@ function withLoadedItems(list) {
     ...list,
     items: loaded.items || [],
     itemCount: Number.isFinite(loaded.itemCount) ? loaded.itemCount : list.itemCount,
-    sourceStamp: loaded.sourceStamp || list.sourceStamp,
+    // 서점이 비워 둔 목록에는 기준 시각이 없다(server.js isYes24NoProducts). 순위표를 만든
+    // 때의 옛 기준 시각을 빈 목록 옆에 붙이지 않는다.
+    sourceStamp: loaded.sourceStamp || ((loaded.items || []).length ? list.sourceStamp : ""),
     updatedAt: loaded.updatedAt || list.updatedAt,
     checkedAt: loaded.checkedAt || list.checkedAt,
     warning: loaded.warning || "",
