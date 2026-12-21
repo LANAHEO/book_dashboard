@@ -84,6 +84,9 @@ const DASHBOARD_SNAPSHOT_ID = "latest";
 // (평소 확인 0.03초, 순위가 바뀐 회차 0.9초, 6시간마다 전수 5.5초 — 알라딘 실시간은
 // 한 시간에 한 번쯤 바뀐다) 무료 한도 안에서 Vercel 에 맡길 수 있다. PC 로컬 서버는
 // 이제 COLLECT_STORES=none 으로 보기만 한다.
+// "Vercel(서울)"은 2026-12-21 에야 사실이 됐다. 그 전 함수는 기본 지역인 미국(iad1)에서
+// 돌았고, 그날 11:06 부터 알라딘이 그 함수의 접속 주소만 403 으로 막았다(같은 iad1 의 새 함수,
+// 서울 함수, 이 PC 는 모두 200). 그래서 vercel.json 의 regions 로 함수를 서울(icn1)에 고정했다.
 // 2026-12-03 부터는 회차마다 알라딘 일간·주간의 첫 쪽도 보고 상상스퀘어 책이 있는 목록을
 // 돌아가며 다시 받는다(followStores). 한 쪽을 읽어 순위로 바꾸는 CPU 는 2.3ms 라, 하루
 // 1,500쪽쯤 늘어도 한 달 몇 분이다.
@@ -1935,7 +1938,9 @@ function noteHostAnswer(host, outcome, detail = {}) {
     guard.block += 1;
 
     if (guard.probing || guard.block >= HOST_BLOCK_STRIKES || detail.retryAfterMs > 0) {
-      startHostRest(host, `서점이 요청을 거절했다(HTTP ${detail.status})`, detail.retryAfterMs);
+      const by = detail.by ? ` · ${detail.by}` : "";
+
+      startHostRest(host, `서점이 요청을 거절했다(HTTP ${detail.status}${by})`, detail.retryAfterMs);
     }
 
     return;
@@ -1995,6 +2000,22 @@ function parseRetryAfterMs(value) {
   return Number.isFinite(at) ? Math.max(0, at - Date.now()) : 0;
 }
 
+// 거절을 누가 했는지. 알라딘 앞에는 CloudFront 가 있어서, 403 이 CloudFront(방화벽)에서
+// 왔는지("CloudFront") 알라딘 서버에서 왔는지("Microsoft-IIS/…")에 따라 원인과 대처가 다르다.
+// 2026-12-21 알라딘 403 때는 이것도 본문도 어디에도 남지 않아, 원인을 따로 시험해서 가려야 했다.
+function blockAnswerer(response) {
+  return String(response.headers.get("server") || "").trim().slice(0, 40);
+}
+
+function blockSnippet(text) {
+  return String(text || "")
+    .replace(/<(script|style)[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<[^>]*>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 160);
+}
+
 // 지금 쉬고 있는 서점. 수집 결과에 실어 보낸다.
 function restingHosts() {
   const now = Date.now();
@@ -2032,8 +2053,12 @@ async function fetchText(url, headers = {}) {
 
     if (!response.ok) {
       if (HOST_BLOCK_STATUSES.has(response.status)) {
+        const by = blockAnswerer(response);
+
+        console.warn(`[guard] ${host} HTTP ${response.status} (${by || "server 머리글 없음"}): ${blockSnippet(text)}`);
         noteHostAnswer(host, "block", {
           status: response.status,
+          by,
           retryAfterMs: parseRetryAfterMs(response.headers.get("retry-after"))
         });
       } else if (response.status >= 500) {
